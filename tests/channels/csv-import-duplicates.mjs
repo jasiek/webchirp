@@ -46,6 +46,22 @@ test("a CSV listing one Location twice keeps both lines", async (t) => {
     assert.match(locationIssues[0][1], /Location 5 is already used by row 2/);
   });
 
+  // Issue #335: the CSV export went through the same driver, so the later
+  // row replaced the earlier one there too and FIRST was dropped unreported.
+  for (const [label, sid] of [["no radio", ""], ["a radio", sessionId]]) {
+    await t.test(`the CSV export keeps both lines (${label})`, async () => {
+      const parsed = await harness.rpc("parse_csv", { csv_text: DUPLICATE_CSV, session_id: sid });
+      const csvText = await harness.rpc("normalize_rows", { rows: parsed.rows, session_id: sid });
+      assert.deepEqual(
+        csvText.split("\r\n").slice(1).filter((line) => line).map((line) => line.split(",").slice(0, 2)),
+        [["2", "OTHER"], ["5", "FIRST"], ["5", "SECOND"]],
+      );
+      const reparsed = await harness.rpc("parse_csv", { csv_text: csvText, session_id: sid });
+      assert.deepEqual(reparsed.rows.map((row) => row.Name), ["OTHER", "FIRST", "SECOND"]);
+      assert.deepEqual(reparsed.errors, []);
+    });
+  }
+
   await t.test("lines CHIRP rejects are still reported, not stored", async () => {
     const csv = [
       "Location,Name,Frequency",
