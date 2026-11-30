@@ -467,9 +467,11 @@ export function createRepeaterQuery(ctx: UiContext) {
     // null is the sources' "there was nothing to ask" — a blank, zero or
     // negative radius. Reporting it as an empty answer would caption the map
     // "0 in range" and log a successful zero-result preview, when in fact no
-    // directory was contacted and the form simply is not filled in yet.
+    // directory was contacted and the form simply is not filled in yet. A form
+    // that also cannot be submitted (a location with no range bounds no
+    // search) says why under the map, as one with no location does.
     if (!result) {
-      positionField?.setMarkers([], "off");
+      showUnplacedCaption();
       return;
     }
     positionField?.setMarkers(result.points, "ok", {
@@ -483,9 +485,9 @@ export function createRepeaterQuery(ctx: UiContext) {
     log.logDebug(`${source.actionLabel.toUpperCase()} PREVIEW ${result.points.length} repeater(s)${result.truncated ? " (area clipped)" : ""}${result.unsupported ? `, ${result.unsupported} unsupported` : ""}${result.unmapped ? `, ${result.unmapped} unmapped` : ""}`);
   }
 
-  // No position is not a failed preview, it is a form not yet filled in: the
-  // map is showing its stand-in line, and a count under it would be counting
-  // nothing. A form that cannot be submitted as it stands says why under the
+  // No position, or no range to preview, is not a failed preview, it is a form
+  // not yet filled in: the map has no answer to draw, and a count under it
+  // would be counting nothing. A form that cannot be submitted as it stands says why under the
   // map instead of staying blank, because that is the readable half of the
   // disabled Query API button -- a title attribute is nothing on a phone.
   // Only when it cannot: a country-wide search is runnable and simply has no

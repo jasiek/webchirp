@@ -1364,6 +1364,47 @@ test("a country-filtered directory is also queryable on a location alone", async
   assert.equal(countrySelect(dom).value, "", "no country was chosen");
 });
 
+test("a location with the range cleared is not a search until a range or a country bounds it", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { dom, log } = buildHarness();
+  const calls = installFetch([
+    { match: "/przemienniki/meta", body: META_JSON },
+    { match: "/przemienniki", body: "<rxf><perspective>repeater</perspective></rxf>" },
+  ]);
+  await dispatch(dom.channelImportPrzemiennikiEl, "click");
+  const latitude = fieldByName(dom, "latitude");
+  latitude.value = "52.2297";
+  await dispatch(latitude, "input");
+  const longitude = fieldByName(dom, "longitude");
+  longitude.value = "21.0122";
+  await dispatch(longitude, "input");
+  const radius = fieldByName(dom, "radius");
+  radius.value = "";
+  await dispatch(radius, "input");
+  // Past the shell's preview debounce (PREVIEW_QUERY_DEBOUNCE_MS), so the
+  // caption shows what the settled form gets.
+  t.mock.timers.tick(600);
+  await flush();
+
+  // Coordinates without a range bound nothing: the directory sends the whole
+  // of itself, as it does for no filter at all.
+  assert.equal(dom.repeaterQuerySubmitEl.disabled, true);
+  assert.match(dom.repeaterQuerySubmitEl.title, /Set a range or choose a country/);
+  assert.match(previewCaption(dom).textContent, /Set a range or choose a country/);
+
+  // The check behind the gate: a submit that gets past it is refused before
+  // any request, as form input the user can fix.
+  await dispatch(dom.repeaterQueryFormEl, "submit");
+  assert.match(log.rejected.join("\n"), /Set a range or choose a country/);
+  assert.deepEqual(log.errors, []);
+  assert.deepEqual(calls.filter((call) => !call.url.includes("/meta")), [], "nothing but the dictionary was fetched");
+
+  // A country bounds the search on its own, range or not.
+  await chooseCountry(dom, "PL");
+  assert.equal(dom.repeaterQuerySubmitEl.disabled, false);
+  assert.equal(dom.repeaterQuerySubmitEl.title, "");
+});
+
 test("an RSGB query fans out over the squares and inserts the matching repeaters", async () => {
   const { dom, log, table } = buildHarness();
   installGeolocation(LONDON);
