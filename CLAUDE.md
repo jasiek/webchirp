@@ -248,6 +248,11 @@ This repository hosts a browser-based CHIRP interface (`web/`) that executes CHI
 - Keep controls and labels task-oriented and explicit.
 
 ## Other considerations
+- Contributors sign `CLA.md` through cla-assistant.io, which shows them the
+  copy of it in the Gist linked to this repository there. A change to
+  `CLA.md` bumps its version line, and the maintainer updates that Gist to
+  the same text; editing the Gist makes every contributor re-sign on their
+  next pull request, so a wording fix that changes nothing is not worth it.
 - webchirp.org is served by Cloudflare Pages, which `.github/workflows/pages.yml`
   deploys `dist/` to. The DNS, the Pages project and Cloudflare Web Analytics
   live in jasiek/webchirp-hosting, not here. Response headers go in the
