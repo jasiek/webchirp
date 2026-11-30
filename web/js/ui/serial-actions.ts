@@ -722,9 +722,10 @@ export function createSerialActions(ctx: UiContext) {
       );
     }
     ctx.table.applyValidationIssues(issues);
-    if (issues.length > 0) {
-      ctx.table.render();
-    }
+    // Always repaint: clearInvalidHighlights() only emptied the table's
+    // record, so a cell the last preflight flagged keeps its red mark and
+    // note until the grid is drawn from the new one, issues or none.
+    ctx.table.render();
     ctx.settings.render();
     const settingIssues = settingsValidation.issues || [];
     return {

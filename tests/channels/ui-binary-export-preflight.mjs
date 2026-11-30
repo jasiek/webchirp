@@ -176,3 +176,27 @@ test("a radio picked while the export's preflight runs cancels the export", asyn
   assert.match(debug, /PREFLIGHT discarded: the selected radio changed while it ran\./);
   assert.doesNotMatch(debug, /PREFLIGHT INVALID/);
 });
+
+test("a refusal the next preflight no longer reports leaves the grid unmarked", async (t) => {
+  // Issue #369: a preflight that passed cleared the highlights it kept, but
+  // only repainted the grid when it found something, so the cell the last
+  // one flagged stayed red, with its note, through the export.
+  const answers = [[AM_REFUSED], []];
+  const { document, exports } = await bootUi(t, {
+    validateRows: async () => {
+      const issues = answers.shift();
+      return { valid: issues.length === 0, issues, warnings: [] };
+    },
+  });
+
+  await dispatch(document.querySelector("#export-binary"), "click");
+  assert.equal(exports.length, 0);
+  assert.equal(cell(document, 1, "Mode").classList.contains("is-invalid"), true);
+
+  await dispatch(document.querySelector("#export-binary"), "click");
+  assert.equal(exports.length, 1, "the second preflight passed");
+  const mode = cell(document, 1, "Mode");
+  assert.equal(mode.classList.contains("is-invalid"), false);
+  assert.equal(mode.title, "");
+  assert.equal(mode.children[0].title, "");
+});
