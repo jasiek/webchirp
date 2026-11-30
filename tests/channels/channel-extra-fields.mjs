@@ -292,6 +292,80 @@ test("a column edit is validated with the channel's extras attached", async () =
   assert.deepEqual(outOfBand.filter(([column]) => column === "Extra"), []);
 });
 
+// The write itself (_apply_rows_to_radio_instance) is the only check a caller
+// that ran no preflight gets -- the agent CLI -- so a changed channel the
+// driver refuses with its extras attached must be refused there too, as the
+// preflight refuses it, and one it only warns about still written. ft450d
+// only warns about a filter width its mode does not offer, and no clone-mode
+// driver in CHIRP makes an extras rule an error (ar8200, a live radio, is the
+// one that does), so the probe raises ft450d's warning as an error while it
+// runs.
+const EXPORT_WITH_STRICT_FILTER = `
+import json
+
+_cls = resolve_session(_sid).image_cls
+_own = vars(_cls).get("validate_memory")
+_lenient = _cls.validate_memory
+
+def _strict(self, mem):
+    return [
+        chirp_common.ValidationError(str(_m)) if str(_m).startswith("Filter width") else _m
+        for _m in _lenient(self, mem)
+    ]
+
+def _export():
+    try:
+        export_image_base64(_sid, json.loads(_rows_json), [])
+    except Exception as exc:
+        return {"type": type(exc).__name__, "message": str(exc)}
+    return None
+
+_cls.validate_memory = _strict
+try:
+    _strict_preflight = validate_rows_for_upload(json.loads(_rows_json), _sid)
+    _strict_export = _export()
+finally:
+    if _own is None:
+        del _cls.validate_memory
+    else:
+        _cls.validate_memory = _own
+json.dumps({
+    "strictIssues": _strict_preflight["issues"],
+    "strictExport": _strict_export,
+    "lenientExport": _export(),
+})
+`;
+
+test("a changed channel the driver refuses with its extras attached is not written", async (t) => {
+  const harness = await sharedHarness();
+  await ensureModule(harness, "ft450d");
+  const loaded = await harness.loadCodeplugBinary(await readImage("Yaesu_FT-450D.img"));
+  t.after(() => harness.rpc("close_session", { session_id: loaded.sessionId }));
+  const index = loaded.rows.findIndex(
+    (row) => row.Mode === "FM" && row.__extra?.bpfilter !== undefined,
+  );
+  assert.ok(index >= 0, "the FT-450D image should hold an FM channel with a filter width");
+  // A filter its mode does not offer, alongside an edit to another column,
+  // with every other channel as it was read so the export erases nothing.
+  const rows = loaded.rows.map((row, rowIndex) => (rowIndex === index
+    ? { ...row, Name: "EDITED", __extra: { ...row.__extra, bpfilter: "9.0 kHz" } }
+    : row));
+
+  const result = await harness.runPythonJson(EXPORT_WITH_STRICT_FILTER, {
+    _rows_json: JSON.stringify(rows),
+    _sid: loaded.sessionId,
+  });
+
+  assert.deepEqual(result.strictIssues.map((issue) => [issue.rowIndex, issue.column]), [[index, "Extra"]]);
+  assert.equal(result.strictExport?.type, "RuntimeUnsupportedError", JSON.stringify(result.strictExport));
+  assert.match(
+    result.strictExport.message,
+    new RegExp(`^Channel ${loaded.rows[index].Location}: Filter width 9\\.0 kHz is not allowed for mode FM`),
+  );
+  // A warning is the driver's to resolve, as the warning says it will.
+  assert.equal(result.lenientExport, null);
+});
+
 // Most drivers that hang extras off a channel (uv5r, h777, btech, anytone...)
 // return from get_memory before building Memory.extra when the slot is empty
 // in the image. A channel the user adds to an empty slot, or any channel on a
