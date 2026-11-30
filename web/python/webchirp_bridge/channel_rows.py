@@ -434,7 +434,8 @@ def _csv_text_for_memories(memories: Sequence[chirp_common.Memory], src_features
     not track separately — it copies rtone into ctone for radios with a single
     tone, and dtcs into rx_dtcs for radios without separate codes — so skipping
     it produces CSV that differs from CHIRP's in exactly those columns. A memory
-    the CSV driver rejects is logged and written unconverted, as CHIRP does.
+    the CSV driver rejects is logged and written unconverted, as CHIRP does,
+    except that a DVMemory still becomes a plain Memory.
     """
     highest = max((int(mem.number) for mem in memories), default=0)
     radio = _blank_csv_radio(max_memory=highest)
@@ -445,6 +446,11 @@ def _csv_text_for_memories(memories: Sequence[chirp_common.Memory], src_features
             )
         except import_logic.ImportError as exc:
             _log_debug(f"Channel {mem.number} exported unconverted: {exc}")
+            # Only import_mem()'s mem_cls turns a DVMemory into a plain Memory.
+            # CHIRP writes a refused one as it is, and DVMemory.to_csv() is the
+            # stale 18-field layout (see _row_values_for_csv): the line would
+            # not match the header, and no CSV import would take it back.
+            mem = _without_dv_routing(mem)
         radio.set_memory(mem)
     return radio.as_string()
 
