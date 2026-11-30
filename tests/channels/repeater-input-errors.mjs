@@ -93,10 +93,41 @@ test("either filter on its own satisfies a country-filtered source", () => {
   const position = { latitude: 52.2297, longitude: 21.0122 };
   assert.match(unmetRequirement(repeaterbook, { country: "", position: null }), /Choose a country/);
   assert.equal(unmetRequirement(repeaterbook, { country: "pl", position: null }), "");
-  assert.equal(unmetRequirement(repeaterbook, { country: "", position }), "");
+  assert.equal(unmetRequirement(repeaterbook, { country: "", position, radius: 30 }), "");
 
   // RSGB has no second way in: it fans out over the squares around a point.
   const rsgb = rsgbSource();
   assert.match(unmetRequirement(rsgb, { country: "gb", position: null }), /Set a location first/);
   assert.equal(unmetRequirement(rsgb, { position }), "");
+});
+
+test("a located country-filtered query with no range is an input error", async (t) => {
+  // Coordinates alone bound nothing: only the range does (FINDINGS.md,
+  // only-the-range-bounds-an-rxf-query), so a location with the Range box
+  // cleared is the unfiltered 18 MB query again. A country still bounds the
+  // search on its own, so choosing one clears this as it clears the other.
+  const repeaterbook = sourceNamed("repeaterbook");
+  const position = { latitude: 52.2297, longitude: 21.0122 };
+  for (const radius of [Number.NaN, 0, -5]) {
+    assert.match(unmetRequirement(repeaterbook, { country: "", position, radius }), /Set a range/, `radius ${radius}`);
+  }
+  assert.equal(unmetRequirement(repeaterbook, { country: "pl", position, radius: Number.NaN }), "");
+
+  const calls = [];
+  const previous = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    calls.push(String(url));
+    return { ok: true, status: 200, text: async () => "<rxf><perspective>repeater</perspective></rxf>" };
+  };
+  t.after(() => {
+    globalThis.fetch = previous;
+  });
+  await assert.rejects(
+    () => repeaterbook.runQuery(
+      { country: "", position, radius: Number.NaN, bands: [], modes: [], only: true },
+      new AbortController().signal,
+    ),
+    (error) => error instanceof RepeaterInputError && /Set a range/.test(error.message),
+  );
+  assert.deepEqual(calls, [], "the query never reached the network");
 });
