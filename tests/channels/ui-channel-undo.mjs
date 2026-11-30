@@ -167,6 +167,32 @@ test("loading another codeplug clears the history", async () => {
   assert.equal(lastStatus(document), "Nothing to undo.");
 });
 
+test("the grid's shortcuts stand down while the Replace-or-merge prompt is open", async () => {
+  // Issue #367: the prompt was missing from the modals that hold the grid's
+  // keyboard, so a cut, paste, move or undo changed the rows behind it.
+  const { document, window } = await boot();
+  await typeName(document, 1, "Brava");
+  clickLocationButton(document, 0);
+  await importSampleCsv(document);
+  assert.equal(document.querySelector("#import-choice-modal").classList.contains("hidden"), false, "the prompt is up");
+
+  window.confirm = () => true;
+  document.body.dispatchEvent(new window.KeyboardEvent("keydown", { key: "ArrowDown", altKey: true, bubbles: true }));
+  await press(document, window, "z");
+  const clipboard = new Map();
+  await dispatch(document.body, "cut", { clipboardData: { setData: (type, text) => clipboard.set(type, text) } });
+  await dispatch(document.body, "paste", {
+    clipboardData: { getData: () => "Location\tName\tFrequency\n0\tPasted\t145.000000\n" },
+  });
+  await flushMicrotasks();
+  assert.equal(clipboard.size, 0, "nothing was cut");
+  assert.deepEqual(tableNames(document), ["Alpha", "Brava", "Delta"]);
+
+  await dispatch(document.querySelector("#import-choice-cancel"), "click");
+  await flushMicrotasks();
+  assert.deepEqual(tableNames(document), ["Alpha", "Brava", "Delta"]);
+});
+
 test("merging an import is undone like an edit", async () => {
   const { document, window } = await boot();
   await importAgain(document, "merge");
