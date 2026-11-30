@@ -84,7 +84,8 @@ whoever takes over maintaining webchirp.
 
 ## 9. Accepting this agreement
 
-You accept this agreement in the way [CONTRIBUTING.md](CONTRIBUTING.md)
+You accept this agreement in the way
+[CONTRIBUTING.md](https://github.com/jasiek/webchirp/blob/master/CONTRIBUTING.md)
 describes. Once accepted, it covers every Contribution You have Submitted
 and every one You Submit later. If a new version of this agreement is
 published, Contributions You Submitted before You accepted it stay under
