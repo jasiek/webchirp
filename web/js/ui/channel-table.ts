@@ -170,6 +170,17 @@ export function createChannelTable(ctx: UiContext) {
   // after the list has changed, so the element's row index may already name
   // another channel by the time the focused cell is captured.
   const boundRows = new WeakMap<Element, ChannelRow>();
+  // The empty memory bindEmptyMemory last bound each row element to, with the
+  // codeplug generation and session it belonged to. Replacing the codeplug or
+  // changing radio moves those on, so focus and any typed draft do not carry
+  // across to whatever now sits at that slot number.
+  interface BoundSlot {
+    slot: number;
+    generation: number;
+    session: RadioSessionHandle | null;
+  }
+  const boundSlots = new WeakMap<Element, BoundSlot>();
+  let codeplugGeneration = 0;
   // Set while restoreFocusedCell moves focus between recycled elements, or
   // takes it off an editor whose channel is no longer shown: the focusout that
   // fires on the element left behind is not the user leaving a cell, and that
@@ -250,11 +261,13 @@ export function createChannelTable(ctx: UiContext) {
   }
 
   function resetUndoHistory(): void {
+    codeplugGeneration += 1;
     undoStack.length = 0;
     redoStack.length = 0;
   }
 
   function restoreUndoRecord(record: UndoRecord): void {
+    codeplugGeneration += 1;
     state.currentRows = copyRows(record.rows);
     clearInvalidHighlights();
     selectedRowIndexes = new Set(record.selected);
@@ -2053,6 +2066,7 @@ export function createChannelTable(ctx: UiContext) {
   function bindEmptyMemory(tr: HTMLTableRowElement, entry: { slot: number; unreadable: boolean }): void {
     delete tr.dataset.rowIdx;
     boundRows.delete(tr);
+    boundSlots.set(tr, { slot: entry.slot, generation: codeplugGeneration, session: state.radioSession });
     tr.dataset.slot = String(entry.slot);
     tr.classList.remove("is-selected");
     tr.classList.add("is-empty-memory");
@@ -2081,6 +2095,7 @@ export function createChannelTable(ctx: UiContext) {
       return;
     }
     tr.dataset.rowIdx = String(rowIdx);
+    boundSlots.delete(tr);
     boundRows.set(tr, row);
     if (tr.dataset.slot !== undefined) {
       // The element last showed an empty memory: undo what that changed.
@@ -2307,14 +2322,13 @@ export function createChannelTable(ctx: UiContext) {
     }
     // Not cellReferenceFor(): the element's row index may be past the end of a
     // list that has just shrunk, and the channel it showed is what restoring
-    // goes by. An empty memory's line has no channel: it goes by the memory
-    // number instead.
+    // goes by. An empty memory's line has no channel: it goes by the slot and
+    // codeplug it was bound under instead.
     const column = active.closest<HTMLElement>("td[data-column]")?.dataset.column;
     const tr = active.closest("tr");
-    const slotText = tr?.dataset.slot;
-    const slot = slotText === undefined ? undefined : Number(slotText);
-    const row = tr && slot === undefined ? boundRows.get(tr) : undefined;
-    if (!column || (slot === undefined ? !row : !Number.isInteger(slot))) {
+    const boundSlot = tr ? boundSlots.get(tr) : undefined;
+    const row = tr && !boundSlot ? boundRows.get(tr) : undefined;
+    if (!column || (!boundSlot && !row)) {
       return null;
     }
     // Narrowed by the tagName test above.
@@ -2325,7 +2339,8 @@ export function createChannelTable(ctx: UiContext) {
       // The channel the editor was showing, not its position: the list may
       // have been replaced or reordered since.
       row,
-      slot,
+      // For an empty memory, the slot and the codeplug it belonged to.
+      boundSlot,
       editor,
       // Only a text editor carries an uncommitted draft; a select commits on
       // change, so there is nothing of its own to put back. Text the user has
@@ -2359,12 +2374,30 @@ export function createChannelTable(ctx: UiContext) {
     if (!captured) {
       return;
     }
-    const { column, slot } = captured;
+    const { column, boundSlot } = captured;
     // The channel was replaced (a file loaded over it) or removed: what was
     // typed went with it, and must not land on whatever row took its place.
-    // An empty memory is found again by its number, as whatever now shows it.
+    // An empty memory belongs to the codeplug and radio it was bound under;
+    // once either changes, drop focus and any draft the same way.
+    if (boundSlot && (boundSlot.generation !== codeplugGeneration || boundSlot.session !== state.radioSession)) {
+      releaseFocus(captured.editor);
+      return;
+    }
+    const slot = boundSlot?.slot;
     const rowIdx = slot === undefined && captured.row ? state.currentRows.indexOf(captured.row) : -1;
     if (slot === undefined && rowIdx < 0) {
+      releaseFocus(captured.editor);
+      return;
+    }
+    // If another operation put a channel into this empty memory while the user
+    // held an uncommitted draft there (for example a merged CSV import), drop
+    // the draft rather than writing it over the new channel.
+    if (
+      slot !== undefined
+      && captured.draft !== null
+      && !displayPositionOfSlot.has(slot)
+      && state.currentRows.some((row) => parsedLocation(row) === slot)
+    ) {
       releaseFocus(captured.editor);
       return;
     }
@@ -2377,13 +2410,19 @@ export function createChannelTable(ctx: UiContext) {
       // no element left to hold the draft. Commit it as a blur would rather
       // than dropping what was typed. After this render rather than inside
       // it: a commit re-renders the window to mark the cell pending. The
-      // channel is looked up again then, since the list may change before
-      // the microtask runs.
+      // channel (or empty memory's codeplug) is checked again then, since the
+      // list may change before the microtask runs.
       const draft = captured.draft;
       if (draft !== null) {
         queueMicrotask(() => {
-          if (slot !== undefined) {
-            void commitRawValue({ rowIdx: -1, slot, column }, draft);
+          if (boundSlot) {
+            if (
+              boundSlot.generation === codeplugGeneration
+              && boundSlot.session === state.radioSession
+              && !state.currentRows.some((row) => parsedLocation(row) === boundSlot.slot)
+            ) {
+              void commitRawValue({ rowIdx: -1, slot: boundSlot.slot, column }, draft);
+            }
             return;
           }
           const currentIdx = captured.row ? state.currentRows.indexOf(captured.row) : -1;
@@ -2396,9 +2435,8 @@ export function createChannelTable(ctx: UiContext) {
       return;
     }
     // bindRowElement has just written the row's stored value into this
-    // element; put the in-progress text back over it. An empty memory's
-    // empty draft is not put over the channel the memory has since become.
-    const draft = captured.slot !== undefined && captured.draft === "" ? null : captured.draft;
+    // element; put the in-progress text back over it.
+    const draft = captured.draft;
     const restoredDraft = draft !== null && editor.tagName === "INPUT";
     if (restoredDraft) {
       editor.value = draft;
