@@ -61,6 +61,11 @@
       "url": null,
       "note": ""
     },
+    "BridgeCom": {
+      "status": "none",
+      "url": "https://support.bridgecomsystems.com/product-support",
+      "note": "Its BCM-220 support page carries the spec sheet and manuals only; its firmware downloads cover the Maverick and the AnyTone radios it resells."
+    },
     "CRT": {
       "status": "none",
       "url": null,
@@ -296,6 +301,11 @@
       "url": null,
       "note": ""
     },
+    "Weierwei": {
+      "status": "unknown",
+      "url": null,
+      "note": ""
+    },
     "Wouxun": {
       "status": "none",
       "url": "https://www.wouxun.com/list.aspx",
@@ -503,6 +513,11 @@
       "url": null,
       "note": ""
     },
+    "Kenwood|TH-K20": {
+      "status": "official",
+      "url": "https://www.kenwood.com/i/products/info/amateur/th_k20/thk20_update_e.html",
+      "note": "Version 1.21 applies to serial numbers B1B through about B5B and is flashed over the KPG-22U cable."
+    },
     "Kenwood|TM-271": {
       "status": "none",
       "url": null,
@@ -542,6 +557,11 @@
       "status": "official",
       "url": "https://www.kenwood.com/i/products/info/amateur/tmv71_d710_main_update_e.html",
       "note": "There are three updaters: main, panel and TNC."
+    },
+    "Kenwood|TM-D750": {
+      "status": "official",
+      "url": "https://www.kenwood.com/i/products/info/amateur/tmd750_update_e.html",
+      "note": "The update loads from a microSD card or over USB with the radio in mass-storage mode."
     },
     "Kenwood|TM-G707": {
       "status": "none",
@@ -888,6 +908,11 @@
       "url": "https://www.yaesu.com/product-detail.aspx?Model=FTM-7250DR&CatName=Legacy",
       "note": ""
     },
+    "Yaesu|FTX-1": {
+      "status": "official",
+      "url": "https://www.yaesu.com/product-detail.aspx?Model=FTX-1%20Series&CatName=HF%20Transceivers/Amplifiers",
+      "note": "The file is on the model's Files tab at yaesu.com; the radio updates itself from a microSD card."
+    },
     "Yaesu|VX-1": {
       "status": "none",
       "url": "https://www.yaesu.com/product-detail.aspx?Model=VX-1R&CatName=Legacy",
@@ -962,6 +987,11 @@
       "status": "community",
       "url": null,
       "note": "Its designer releases the AVRT5 firmware, which the owner flashes with AVR serial tools."
+    },
+    "Boristone|BR-3": {
+      "status": "none",
+      "url": "https://boristone.m.icoc.me/col.jsp?id=109",
+      "note": "Boristone's download page lists programming software for the BR-3 and its 7RL version, not firmware."
     }
   }
 }

@@ -257,7 +257,7 @@ _apply_rows_to_radio_instance(_radio, _rows)
 _roundtrip, _, _ = _radio_rows_from_instance(_radio)
 _locations = sorted(int(_r.get("Location", 0) or 0) for _r in _roundtrip)
 _powers = {str(_r.get("Location", "")): str(_r.get("Power", "")) for _r in _roundtrip}
-_image = _radio.get_mmap().get_byte_compatible().get_packed()
+_image = _radio.get_mmap().get_packed()
 json.dumps({
     "memorySize": _size,
     "imageSize": len(_image),
@@ -475,7 +475,7 @@ _existing.duplex = "off"
 _existing.offset = 0
 _existing.mode = "NFM"
 _radio.set_memory(_existing)
-_image = _radio.get_mmap().get_byte_compatible().get_packed()
+_image = _radio.get_mmap().get_packed()
 _session = open_radio_session(_module, _class_name)
 _session.record_image(bytes(_image), _radio_cls, ImageOrigin.FILE)
 _readable_rows, _, _ = _radio_rows_from_instance(_radio)
@@ -549,7 +549,7 @@ _rows = json.loads(_rows_json)
 _radio_cls = _import_radio_class(_sel_module, _sel_class)
 _radio = _radio_cls(memmap.MemoryMapBytes(bytes(_radio_cls._memsize)))
 _apply_rows_to_radio_instance(_radio, _rows)
-_image = _radio.get_mmap().get_byte_compatible().get_packed()
+_image = _radio.get_mmap().get_packed()
 _session = open_radio_session(_sel_module, _sel_class)
 _session.record_image(bytes(_image), _radio_cls, ImageOrigin.FILE)
 _rows[0]["Frequency"] = ""

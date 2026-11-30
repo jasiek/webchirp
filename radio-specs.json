@@ -6753,6 +6753,103 @@
       "caveat": "Figures are from the Radtel RT-490 this radio is cloned from and have not been confirmed for this rebadge.",
       "note": "Radtel RT-490 / JC-8629 family clone; bands taken from the RT-490 spec, not verified for this rebadge."
     },
+    "Boristone|BR-3": {
+      "formFactor": "handheld",
+      "batteryMah": 3000,
+      "charging": null,
+      "powerW": {
+        "min": null,
+        "max": 8
+      },
+      "bands": [
+        {
+          "band": "VHF",
+          "rxMHz": [
+            136,
+            174
+          ],
+          "txMHz": [
+            136,
+            174
+          ]
+        },
+        {
+          "band": "UHF",
+          "rxMHz": [
+            400,
+            520
+          ],
+          "txMHz": [
+            400,
+            520
+          ]
+        }
+      ],
+      "modulations": null,
+      "display": true,
+      "inProduction": null,
+      "dualReceive": null,
+      "crossBandRepeater": null,
+      "aprs": null,
+      "gps": null,
+      "bluetoothProgramming": null,
+      "sources": [
+        "https://boristone.m.icoc.me/pd.jsp?mid=3&pid=44&groupId=25&desc=false",
+        "https://11701864.s21i.faimallusr.com/2/ABUIABACGAAgpJbuwgUortKFmwIwhAc4uAw.jpg"
+      ],
+      "caveat": "Boristone's figures for the BR-3 (潜水舰); it gives one range per band, not split by receive and transmit. The 7RL version CHIRP supports may differ.",
+      "note": "Boristone's own product page (BR-3(潜水舰)) carries its specs only as an image: <=8W, 136-174 400-520MHz, 3000mAh, 128*2 channels, 195 g, 110x57x33 mm; product photos show an LCD. The CHIRP driver (7RL CPS) limits channels to 136-174/400-480 MHz and the PR author reports 66-88 MHz broadcast FM receive on the box; neither is a manufacturer source, so they are not in the table. Charger type not stated. The Baidu Baike and PChome pages cited in CHIRP PR #1725 refused automated fetches."
+    },
+    "BridgeCom|BCM-220": {
+      "formFactor": "mobile",
+      "batteryMah": null,
+      "charging": [],
+      "powerW": {
+        "min": 5,
+        "max": 30
+      },
+      "bands": [
+        {
+          "band": "1.25 m",
+          "rxMHz": [
+            222,
+            224.995
+          ],
+          "txMHz": [
+            222,
+            224.995
+          ]
+        },
+        {
+          "band": "1.25 m",
+          "rxMHz": [
+            219,
+            220
+          ],
+          "txMHz": [
+            219,
+            220
+          ]
+        }
+      ],
+      "modulations": [
+        "FM"
+      ],
+      "display": true,
+      "inProduction": null,
+      "dualReceive": false,
+      "crossBandRepeater": false,
+      "aprs": null,
+      "gps": null,
+      "bluetoothProgramming": null,
+      "sources": [
+        "https://cdn.shopify.com/s/files/1/0833/9095/files/BCM-220_Spec_Sheet_V1.2.pdf",
+        "https://support.bridgecomsystems.com/bcm-220",
+        "https://cdn.shopify.com/s/files/1/0833/9095/files/BCM-220_Users_Manual_V_1_3.pdf"
+      ],
+      "caveat": "219–220 MHz is data only; the radio forces channels there to data.",
+      "note": "Spec sheet V1.2: 222.0-224.995 MHz RX/TX voice/data, 219-220.0 data only, 5/10/20/30 W, 128x32 dot-matrix display, wide/narrow FM, 13.8 V DC, 250 channels. Single-band set with one receiver chain, so no dual receive or cross-band repeat. A user review on BridgeCom's site says it is no longer sold, but the product page was behind a bot check, so inProduction is left null."
+    },
     "CRT|Micron UV": {
       "formFactor": "mobile",
       "batteryMah": null,
@@ -12244,6 +12341,47 @@
       "caveat": "TH-K2AT; ships with the PB-43N NiMH pack.",
       "note": "TH-K2AT; ships with PB-43N NiMH pack, capacity not documented"
     },
+    "Kenwood|TH-K20": {
+      "formFactor": "handheld",
+      "batteryMah": 1130,
+      "charging": [
+        "cradle"
+      ],
+      "powerW": {
+        "min": 1,
+        "max": 5.5
+      },
+      "bands": [
+        {
+          "band": "2 m",
+          "rxMHz": [
+            136,
+            174
+          ],
+          "txMHz": [
+            144,
+            148
+          ]
+        }
+      ],
+      "modulations": [
+        "FM"
+      ],
+      "display": true,
+      "inProduction": false,
+      "dualReceive": false,
+      "crossBandRepeater": false,
+      "aprs": false,
+      "gps": false,
+      "bluetoothProgramming": false,
+      "sources": [
+        "https://www.kenwood.com/ca/com/amateur/th-k20a/spec.html",
+        "https://www2.jvckenwood.com/ca/com/support/pdf/TH-K20A_Brochure.pdf",
+        "https://www.kenwood.com/i/products/info/amateur/software_download.html"
+      ],
+      "caveat": "Figures are the TH-K20A's; the TH-K20E transmits 144–146 MHz. Output drops to about 3.5 W on the BT-16 AAA case.",
+      "note": "TH-K20A spec page: TX 144-148, RX 136-174, 5.5/2/1 W (approx 3.5 W with BT-16), F3E/F2D. Brochure: KNB-63L 1,130 mAh Li-ion, KSC-35S rapid charger, 'Li-ion Battery & Cradle Charger', backlit 13-segment LCD. Kenwood's software page files it under Discontinued. TH-K20E 144-146 TX from Kenwood E-version manual (not fetched directly). Programmed with MCP-5A over the KPG-22U cable."
+    },
     "Kenwood|TK-2140K": {
       "formFactor": "handheld",
       "batteryMah": null,
@@ -14864,6 +15002,77 @@
       ],
       "caveat": "US TM-D710A; receive has cellular bands blocked. GPS via an external NMEA receiver (the TM-D710GA has it built in).",
       "note": "US TM-D710A; RX has cellular bands blocked. GPS via external NMEA receiver (TM-D710GA has it built in)."
+    },
+    "Kenwood|TM-D750": {
+      "formFactor": "mobile",
+      "batteryMah": null,
+      "charging": [],
+      "powerW": {
+        "min": 5,
+        "max": 50
+      },
+      "bands": [
+        {
+          "band": "General coverage",
+          "rxMHz": [
+            108,
+            524
+          ],
+          "txMHz": null
+        },
+        {
+          "band": "2 m",
+          "rxMHz": [
+            136,
+            174
+          ],
+          "txMHz": [
+            144,
+            148
+          ]
+        },
+        {
+          "band": "1.25 m",
+          "rxMHz": [
+            216,
+            260
+          ],
+          "txMHz": [
+            222,
+            225
+          ]
+        },
+        {
+          "band": "70 cm",
+          "rxMHz": [
+            410,
+            470
+          ],
+          "txMHz": [
+            430,
+            450
+          ]
+        }
+      ],
+      "modulations": [
+        "FM",
+        "AM",
+        "D-STAR"
+      ],
+      "display": true,
+      "inProduction": true,
+      "dualReceive": true,
+      "crossBandRepeater": true,
+      "aprs": true,
+      "gps": true,
+      "bluetoothProgramming": true,
+      "sources": [
+        "https://rigpix.com/kenwood/tmd750ae_manual_r1.pdf",
+        "https://www.dxengineering.com/parts/kwd-tm-d750a",
+        "https://www.kenwood.com/i/products/info/amateur/mcpd750_e.html"
+      ],
+      "caveat": "Figures are the TM-D750A's (220 MHz at 20 W). The TM-D750E transmits 144–146/430–440 MHz, has no 220 MHz band and no cross-band repeater.",
+      "note": "Kenwood TM-D750A/E user manual R1 spec pages: A: Band A TX 144-148/222-225/430-450, RX 108-174/216-260/410-470; Band B RX 108-524 (receive only); 50/10/5 W (220M 20/10/5); A3E receive; built-in GPS (GPS/QZSS/Galileo), Bluetooth 5.0, WLAN; APRS KISS TNC; simultaneous reception of two signals; menu 143 Repeater Mode (Cross Band) marked TM-D750A only. MCP-D750 connects over USB-C or Bluetooth. DX Engineering's page was read through a summarizer that reported no cross-band repeat; the manual's menu list is the authority here."
     },
     "Kenwood|TM-G707": {
       "formFactor": "mobile",
@@ -26566,6 +26775,73 @@
       "caveat": "16-channel UHF mini radio with desktop charger. Retailers disagree on power (2 W vs under 5 W).",
       "note": "16ch UHF mini radio with desktop charger. Retailers disagree on power (2W vs <5W)."
     },
+    "Weierwei|VEV-V6": {
+      "formFactor": "handheld",
+      "batteryMah": null,
+      "charging": [
+        "cradle"
+      ],
+      "powerW": {
+        "min": null,
+        "max": 5
+      },
+      "bands": null,
+      "modulations": null,
+      "display": null,
+      "inProduction": null,
+      "dualReceive": null,
+      "crossBandRepeater": null,
+      "aprs": null,
+      "gps": null,
+      "bluetoothProgramming": null,
+      "sources": [
+        "https://arthasurya.com/product/handy-talkie-v6-vhf-350-mhz-vev/",
+        "https://www.mbizmarket.co.id/catalog/detail/handy-talky-ht-weierwei-vev-v6-4361097-7542472.html"
+      ],
+      "caveat": "Sold in VHF and UHF versions; retailers disagree on the UHF range (400–480 vs 400–438 MHz), so no band is listed.",
+      "note": "No manufacturer page found. Artha Surya (Indonesian dealer): VHF 136-174 / UHF 340-400 or 400-480, 128 ch, 5 W, 3800 mAh Li-ion (single source, not used), desktop charger and adaptor in the box, FM radio. Mbizmarket: VHF 130-174 UHF 400-438, 5 W. The CHIRP driver's radio reports 400-470 MHz in its ident, but that is not a published figure."
+    },
+    "Weierwei|VEV-V8 Plus": {
+      "formFactor": "handheld",
+      "batteryMah": 1600,
+      "charging": [
+        "cradle"
+      ],
+      "powerW": {
+        "min": null,
+        "max": 5
+      },
+      "bands": [
+        {
+          "band": "UHF",
+          "rxMHz": [
+            400,
+            470
+          ],
+          "txMHz": [
+            400,
+            470
+          ]
+        }
+      ],
+      "modulations": [
+        "FM"
+      ],
+      "display": true,
+      "inProduction": null,
+      "dualReceive": null,
+      "crossBandRepeater": null,
+      "aprs": null,
+      "gps": null,
+      "bluetoothProgramming": null,
+      "sources": [
+        "https://www.hi-radio.com/product/weierwei-vev-v8-plus-uhf-walkie-talkie-vox-dtmf-fm-radio-transceiver/",
+        "https://alafone.com/?p=18502",
+        "https://arthasurya.com/product/ht-vev-v8-plus/"
+      ],
+      "caveat": "Figures are the UHF version's; a VHF (136–174 MHz) version is also sold. Retailer listings only.",
+      "note": "No manufacturer page found. Hi-Radio and Alafone: UHF 400-470, 5 W with hi/lo, 1600 mAh Li-ion, LCD, FM radio, VOX, DTMF, 128 ch. Artha Surya: single band, VHF 136-174 or UHF 400-470, up to 5 W, up to 199 ch, LCD, desktop charger and adaptor included. Low-power wattage not published."
+    },
     "Wouxun|KG-1000G": {
       "formFactor": "mobile",
       "batteryMah": null,
@@ -31685,6 +31961,200 @@
       ],
       "caveat": "",
       "note": "Mid/low power levels not verified from a primary spec table."
+    },
+    "Yaesu|FTX-1": {
+      "formFactor": "portable",
+      "batteryMah": 6400,
+      "charging": [
+        "usb-c",
+        "external"
+      ],
+      "powerW": {
+        "min": 0.5,
+        "max": 10
+      },
+      "bands": [
+        {
+          "band": "General coverage",
+          "rxMHz": [
+            0.03,
+            174
+          ],
+          "txMHz": null
+        },
+        {
+          "band": "160 m",
+          "rxMHz": [
+            1.8,
+            2
+          ],
+          "txMHz": [
+            1.8,
+            2
+          ]
+        },
+        {
+          "band": "80 m",
+          "rxMHz": [
+            3.5,
+            4
+          ],
+          "txMHz": [
+            3.5,
+            4
+          ]
+        },
+        {
+          "band": "60 m",
+          "rxMHz": [
+            5.332,
+            5.405
+          ],
+          "txMHz": [
+            5.332,
+            5.405
+          ]
+        },
+        {
+          "band": "40 m",
+          "rxMHz": [
+            7,
+            7.3
+          ],
+          "txMHz": [
+            7,
+            7.3
+          ]
+        },
+        {
+          "band": "30 m",
+          "rxMHz": [
+            10.1,
+            10.15
+          ],
+          "txMHz": [
+            10.1,
+            10.15
+          ]
+        },
+        {
+          "band": "20 m",
+          "rxMHz": [
+            14,
+            14.35
+          ],
+          "txMHz": [
+            14,
+            14.35
+          ]
+        },
+        {
+          "band": "17 m",
+          "rxMHz": [
+            18.068,
+            18.168
+          ],
+          "txMHz": [
+            18.068,
+            18.168
+          ]
+        },
+        {
+          "band": "15 m",
+          "rxMHz": [
+            21,
+            21.45
+          ],
+          "txMHz": [
+            21,
+            21.45
+          ]
+        },
+        {
+          "band": "12 m",
+          "rxMHz": [
+            24.89,
+            24.99
+          ],
+          "txMHz": [
+            24.89,
+            24.99
+          ]
+        },
+        {
+          "band": "10 m",
+          "rxMHz": [
+            28,
+            29.7
+          ],
+          "txMHz": [
+            28,
+            29.7
+          ]
+        },
+        {
+          "band": "6 m",
+          "rxMHz": [
+            50,
+            54
+          ],
+          "txMHz": [
+            50,
+            54
+          ]
+        },
+        {
+          "band": "2 m",
+          "rxMHz": [
+            144,
+            148
+          ],
+          "txMHz": [
+            144,
+            148
+          ]
+        },
+        {
+          "band": "General coverage",
+          "rxMHz": [
+            400,
+            470
+          ],
+          "txMHz": null
+        },
+        {
+          "band": "70 cm",
+          "rxMHz": [
+            430,
+            450
+          ],
+          "txMHz": [
+            430,
+            450
+          ]
+        }
+      ],
+      "modulations": [
+        "SSB",
+        "CW",
+        "AM",
+        "FM",
+        "C4FM"
+      ],
+      "display": true,
+      "inProduction": true,
+      "dualReceive": true,
+      "crossBandRepeater": null,
+      "aprs": true,
+      "gps": "optional",
+      "bluetoothProgramming": false,
+      "sources": [
+        "https://rigpix.com/yaesu/ftx1_manual.pdf",
+        "https://rigpix.com/yaesu/ftx1-series_leaflet.pdf",
+        "https://www.yaesu.com/product-detail.aspx?Model=FTX-1%20Series&CatName=HF%20Transceivers/Amplifiers"
+      ],
+      "caveat": "US FTX-1 Field: 6 W on its battery, 10 W on 13.8 V. The Optima adds the SPA-1 amp (100 W HF/6 m, 50 W 2 m/70 cm). No HF+HF dual receive; UK adds 4 m.",
+      "note": "US operation manual spec page: TX 1.8-450 MHz amateur bands only (70-70.5 UK only), RX 30 kHz-174 / 400-470 MHz; Field 0.5-6 W on SBR-52LI, 0.5-10 W on EXT 13.8 V; Optima 5-100 W HF/50, 5-50 W 144/430. SBR-52LI 10.8 V 6400 mAh, charged in the radio from DC 13.8 V or by itself from a 45 W USB PD charger. Simultaneous reception of two bands except HF/HF; APRS menu; GPS needs the optional FGPS-5; BU-6 Bluetooth is for headsets only. HF band edges are the US allocations (the manual specifies only 'amateur bands'); 60 m is the five US channels 5.332-5.405. Cross-band repeat not mentioned in the operation manual (the Advanced Manual was not checked)."
     },
     "Yaesu|VX-1": {
       "formFactor": "handheld",

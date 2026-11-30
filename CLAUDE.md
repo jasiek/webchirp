@@ -179,7 +179,7 @@ This repository hosts a browser-based CHIRP interface (`web/`) that executes CHI
   handled once in generic code, for every driver that does it. Only a driver
   that breaks CHIRP's own contract -- an upstream defect -- gets a workaround:
   - It lives in `web/python/webchirp_bridge/workarounds/`, one submodule per
-    CHIRP driver module, named after it (`workarounds/uv5r.py`), naming the
+    CHIRP driver module, named after it (`workarounds/vx8.py`), naming the
     affected classes inside. Each submodule is listed in
     `RUNTIME_PYTHON_FILES` like any runtime module.
   - Generic code calls it only through a hook that `workarounds/__init__.py`

@@ -7,7 +7,7 @@ import { createHttpStatusError } from "./http-errors.ts";
 // all match this revision; scripts/build-catalog.ts and the bundle build
 // enforce it at build time and the runtime rejects a mismatched static catalog
 // or bundle manifest.
-export const DEFAULT_CHIRP_REVISION = "d99bb227093a0191a973ab9aa17276a0bee7b00a";
+export const DEFAULT_CHIRP_REVISION = "75918bed1447d3f55476fed48d708a5ebe465d5d";
 export const DEFAULT_DRIVER_SET = "chirp";
 export const QUANSHENG_UNOFFICIAL_DRIVER_SET = "quansheng-unofficial";
 export const DRIVER_SETS = Object.freeze([
@@ -103,7 +103,6 @@ export const RUNTIME_PYTHON_FILES = Object.freeze([
   "webchirp_bridge/workarounds/__init__.py",
   "webchirp_bridge/workarounds/ft1d.py",
   "webchirp_bridge/workarounds/kguv9dplus.py",
-  "webchirp_bridge/workarounds/uv5r.py",
   "webchirp_bridge/workarounds/vx8.py",
 ]);
 
