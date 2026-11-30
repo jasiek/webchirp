@@ -77,11 +77,13 @@ def _blank_csv_radio(max_memory: int = 999) -> CSVRadio:
 class _StoredInFileOrder(list[chirp_common.Memory]):
     """``CSVRadio.memories`` that also keeps every memory stored into it.
 
-    ``CSVRadio._load()`` stores each line it accepts at its Location
-    (``self.memories[mem.number] = mem``), so a later line naming the same
-    Location silently replaces an earlier one (issue #319). Watching those
-    stores keeps every accepted line, in file order, while the parsing, the
-    lines it skips and the errors it reports all stay CHIRP's own.
+    ``CSVRadio`` keeps one memory per Location: ``_load()`` stores each line
+    it accepts at its Location (``self.memories[mem.number] = mem``) and
+    ``set_memory()`` does the same, so a later line or row naming the same
+    Location silently replaces an earlier one, on import (issue #319) and on
+    export (issue #335). Watching those stores keeps every one, in the order
+    it was stored, while the parsing, the lines it skips, the errors it
+    reports and the text it writes all stay CHIRP's own.
     """
 
     def __init__(self, memories: list[chirp_common.Memory]) -> None:
@@ -436,9 +438,17 @@ def _csv_text_for_memories(memories: Sequence[chirp_common.Memory], src_features
     it produces CSV that differs from CHIRP's in exactly those columns. A memory
     the CSV driver rejects is logged and written unconverted, as CHIRP does,
     except that a DVMemory still becomes a plain Memory.
+
+    Two memories sharing a Location are both written, in the order given:
+    CHIRP's export reads a radio, which has one memory per Location, but the
+    grid's rows can hold two, and the upload preflight already flags the
+    later one. Exported through the driver alone, the later would silently
+    replace the earlier.
     """
     highest = max((int(mem.number) for mem in memories), default=0)
     radio = _blank_csv_radio(max_memory=highest)
+    stores = _StoredInFileOrder(radio.memories)
+    radio.memories = stores
     for mem in memories:
         try:
             mem = import_logic.import_mem(
@@ -452,6 +462,7 @@ def _csv_text_for_memories(memories: Sequence[chirp_common.Memory], src_features
             # not match the header, and no CSV import would take it back.
             mem = _without_dv_routing(mem)
         radio.set_memory(mem)
+    radio.memories = sorted(stores.stored, key=lambda mem: mem.number)
     return radio.as_string()
 
 
