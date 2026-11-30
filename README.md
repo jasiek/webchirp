@@ -182,6 +182,12 @@ wrong one still echoes perfectly. The same cases run against fake hardware in
 
 See the Core Architecture section of [CLAUDE.md](CLAUDE.md).
 
+## Contributing
+
+webchirp is licensed under the [GNU AGPL v3](LICENSE). Contributors sign the
+[Contributor License Agreement](CLA.md) once, from their first pull request;
+[CONTRIBUTING.md](CONTRIBUTING.md) explains how.
+
 ## Important scope note
 
 The file-backed workflows (CSV, `.img`, settings) run unmodified CHIRP Python
