@@ -543,7 +543,22 @@ export function createOfflineCache(env: OfflineEnv): OfflineCache {
     buildHash: string,
     record: (source: PageSource) => void,
   ): Promise<Response> {
-    const network = env.fetch(request);
+    // Aborted once the cached copy answers instead, so an abandoned request
+    // -- no headers yet, or a body that stalled -- is not left open for as
+    // long as the worker lives. A RequestInit's signal replaces the
+    // request's own, which the page aborts when it gives up on the request
+    // (a navigation stopped, a fetch cancelled), so that one is passed on.
+    // Any RequestInit also turns a navigation's mode into "same-origin"
+    // (Fetch's Request constructor), which these same-origin URLs answer
+    // alike.
+    const abandon = new AbortController();
+    const own: AbortSignal | undefined = request.signal;
+    if (own?.aborted) {
+      abandon.abort(own.reason);
+    } else {
+      own?.addEventListener("abort", () => abandon.abort(own.reason), { once: true });
+    }
+    const network = env.fetch(request, { signal: abandon.signal });
     // Losing to the timeout is not an error: the cached copy answered.
     network.catch(() => {});
     const cached = await (await env.caches.open(buildCacheName(buildHash))).match(key, MATCH_OPTIONS);
@@ -573,6 +588,8 @@ export function createOfflineCache(env: OfflineEnv): OfflineCache {
     } catch (error) {
       record(error instanceof NetworkTimeout ? "cache_after_timeout" : "cache");
     }
+    // The network's answer is not used, whatever stage it reached.
+    abandon.abort();
     return cached;
   }
 
