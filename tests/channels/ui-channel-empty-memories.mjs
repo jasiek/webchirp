@@ -17,7 +17,7 @@ import {
   selectRadioBySearch,
   tableNames,
 } from "../support/ui-interactions.mjs";
-import { withRadioSessions } from "../support/fake-runtime-api.mjs";
+import { fakeRowCheck, withRadioSessions } from "../support/fake-runtime-api.mjs";
 
 const HEADERS = ["Location", "Name", "Frequency"];
 const BOUNDS = { min: 0, max: 9 };
@@ -35,12 +35,13 @@ const SHOW_EMPTY_KEY = "webchirp-show-empty-memories";
 // Boot the UI with a stubbed runtime whose driver numbers its memories
 // BOUNDS, then load `rows` through the CSV import path. With selectRadio
 // false nothing is selected, and the grid is on CHIRP's unbounded CSV schema.
-async function boot({ rows = SPARSE_ROWS, selectRadio = true, location = {}, before } = {}) {
+async function boot({ rows = SPARSE_ROWS, selectRadio = true, location = {}, before, importNow = true } = {}) {
   const { document, window } = installIndexPage();
   before?.(window);
   // What each Export CSV sent the runtime: the rows the editor holds, which
   // are also what an upload writes.
   const exports = [];
+  const rowCheck = fakeRowCheck();
   const { createUiController } = await import("../../web/js/ui.ts");
   const ui = createUiController();
   const columns = { Location: { kind: "int", editable: false, ...BOUNDS, ...location } };
@@ -55,6 +56,7 @@ async function boot({ rows = SPARSE_ROWS, selectRadio = true, location = {}, bef
     getRadioMetadata: async () => ({ headers: HEADERS, columns }),
     getRadioSettings: async () => ({ supported: false, available: false, requiresImage: false, message: "", groups: [] }),
     parseCsv: async () => ({ headers: HEADERS, rows: rows.map((row) => ({ ...row })), errors: [] }),
+    normalizeAndValidateRows: rowCheck.normalizeAndValidateRows,
     normalizeRows: async ({ rows: exported }) => {
       exports.push(exported.map((row) => ({ ...row })));
       return "";
@@ -65,13 +67,15 @@ async function boot({ rows = SPARSE_ROWS, selectRadio = true, location = {}, bef
     selectRadioBySearch(document, "Acme One");
     await flushMicrotasks();
   }
-  await importSampleCsv(document);
+  if (importNow) {
+    await importSampleCsv(document);
+  }
   const heldLocations = async () => {
     await dispatch(document.querySelector("#export-csv"), "click");
     await flushMicrotasks();
     return exports.at(-1).map((row) => row.Location);
   };
-  return { document, window, heldLocations };
+  return { document, window, heldLocations, calls: rowCheck.calls };
 }
 
 function toggle(document) {
@@ -343,4 +347,53 @@ test("a memory the driver could not read is shown locked, not as free", async ()
   for (const tr of channelRows(document)) {
     assert.equal(tr.children[1].children[0].disabled, false);
   }
+});
+
+test("a draft typed in an empty memory is dropped when a CSV import replaces the list", async () => {
+  // With only a blank inserted row, importing a CSV replaces the list without
+  // asking. Text typed in empty memory 4 must neither overwrite the imported
+  // channel 4 nor carry over into an empty memory 4 of the new file.
+  const csvRows = [];
+  const { document, heldLocations, calls } = await boot({ rows: csvRows, importNow: false });
+  await dispatch(document.querySelector("#channel-insert"), "click");
+  await clickToggle(document);
+
+  const editor = emptyMemoryLine(document, 4).children[1].children[0];
+  editor.focus();
+  editor.value = "Draft";
+  const callsBefore = calls.length;
+
+  csvRows.push(...SPARSE_ROWS);
+  await importSampleCsv(document);
+
+  assert.ok(!document.querySelector("#mem-table tbody").contains(document.activeElement),
+    "focus left the grid");
+  assert.deepEqual(tableNames(document), ["Alpha", "Bravo", "Delta", "Hotel"]);
+  assert.equal(calls.length, callsBefore, "nothing was committed");
+  assert.deepEqual(await heldLocations(), ["0", "1", "4", "8"]);
+});
+
+test("a draft typed in an empty memory does not carry over when that memory is still empty in the imported file", async () => {
+  const csvRows = [];
+  const { document, heldLocations, calls } = await boot({ rows: csvRows, importNow: false });
+  await dispatch(document.querySelector("#channel-insert"), "click");
+  await clickToggle(document);
+
+  const editor = emptyMemoryLine(document, 4).children[1].children[0];
+  editor.focus();
+  editor.value = "Draft";
+  const callsBefore = calls.length;
+
+  // Imported file leaves memory 4 empty.
+  csvRows.push(
+    { Location: "0", Name: "Alpha", Frequency: "146.520000" },
+    { Location: "1", Name: "Bravo", Frequency: "146.940000" },
+  );
+  await importSampleCsv(document);
+
+  assert.ok(!document.querySelector("#mem-table tbody").contains(document.activeElement),
+    "focus left the grid");
+  assert.equal(emptyMemoryLine(document, 4).children[1].children[0].value, "");
+  assert.equal(calls.length, callsBefore, "nothing was committed");
+  assert.deepEqual(await heldLocations(), ["0", "1"]);
 });

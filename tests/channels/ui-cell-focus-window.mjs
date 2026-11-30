@@ -209,3 +209,47 @@ test("a draft scrolled out of the window commits to its channel after the list s
   const committed = calls.flatMap(({ rows }) => rows.map(({ row, edits }) => [row.Location, edits]));
   assert.deepEqual(committed, [["2", [{ column: "Name", value: "Draft" }]]]);
 });
+
+test("a draft typed in an empty memory scrolled out of the window commits only on the same codeplug", async () => {
+  const sparseRows = [
+    { Location: "0", Name: "CH0", Mode: "FM" },
+    { Location: "1", Name: "CH1", Mode: "FM" },
+  ];
+  const { document, viewport, calls } = await windowedGrid({ csvRows: sparseRows });
+  document.querySelector("#channel-show-empty").dispatchEvent(domEvent({ type: "click" }));
+  await flushMicrotasks();
+
+  const emptyLine = (slot) => Array.from(document.querySelector("#mem-table tbody").children)
+    .find((tr) => tr.dataset.slot === String(slot));
+
+  // Scrolling an empty memory out of view on the same codeplug commits its draft.
+  const firstInput = emptyLine(4).children[1].children[0];
+  firstInput.focus();
+  firstInput.value = "Draft";
+  scrollTo(document, viewport, 50);
+  await flushMicrotasks();
+
+  const committed = calls.flatMap(({ rows }) => rows.map(({ row, edits }) => [row.Location, edits]));
+  assert.deepEqual(committed, [["4", [{ column: "Name", value: "Draft" }]]]);
+
+  // If the codeplug is replaced (here by Undo) before the microtask runs,
+  // the queued empty-memory draft is dropped instead of creating a channel.
+  scrollTo(document, viewport, 0);
+  await flushMicrotasks();
+  const secondInput = emptyLine(5).children[1].children[0];
+  secondInput.focus();
+  secondInput.value = "Stale";
+  const callsBefore = calls.length;
+  scrollTo(document, viewport, 50);
+  document.body.dispatchEvent(domEvent({ type: "keydown", key: "z", ctrlKey: true }));
+  await flushMicrotasks();
+
+  assert.equal(
+    calls.slice(callsBefore).flatMap(({ rows }) => rows.flatMap(({ edits }) => edits)).length,
+    0,
+    "the queued empty-memory draft was dropped",
+  );
+  scrollTo(document, viewport, 0);
+  await flushMicrotasks();
+  assert.ok(emptyLine(5), "memory 5 stayed empty");
+});
