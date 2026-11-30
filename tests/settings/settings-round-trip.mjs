@@ -368,6 +368,63 @@ test("a setting CHIRP could not load does not abort the write for every other on
   }
 });
 
+// Issue #355: the panel lets the user fill in a value CHIRP could not load,
+// as desktop CHIRP's editor does (its change handler sets the value whether
+// or not it was initialized, wxui/settingsedit.py). The write skipped every
+// uninitialized value, the user's entry included, so the edit vanished from
+// the image and from the panel without a word.
+test("an edit to a setting CHIRP could not load is written", async () => {
+  const { harness, catalog } = await context();
+  const { match, raw } = await loadImageFor(harness, catalog, EDITABLE_IMAGE);
+
+  for (const { field, byte, why } of UNWRITABLE_BYTE_CASES) {
+    const result = await harness.runPythonJson(
+      `
+_r = _import_radio_class(_m, _c)(memmap.MemoryMapBytes(bytes(
+    chirp_common.CloneModeRadio._strip_metadata(base64.b64decode(_b))[0])))
+setattr(_r._memobj.settings, _f, _v)
+def _find(_nodes):
+    for _n in _nodes:
+        if _n["kind"] == "group":
+            _hit = _find(_n["children"])
+            if _hit:
+                return _hit
+        elif _n["id"] == _f:
+            return _n
+    return None
+_payload = _serialize_radio_settings(_r.get_settings())
+_value = _find(_payload)["values"][0]
+_loaded = {"initialized": _value["initialized"], "mutable": _value["mutable"]}
+# The second option of a list is stored as index 1; an integer as itself.
+_byte = 1 if _value["type"] == "enum" else 5
+_value["current"] = _value["options"][_byte] if _value["type"] == "enum" else _byte
+_res = _validate_and_apply_radio_settings(_r, _payload, apply_changes=True)
+_reply = _find(_res["settings"])["values"][0]
+json.dumps({"loaded": _loaded, "edit": _value["current"], "byte": _byte, "valid": _res["valid"],
+            "issues": _res["issues"], "reply": _reply,
+            "after": int(getattr(_r._memobj.settings, _f))})
+      `,
+      {
+        _m: match.module,
+        _c: match.className,
+        _b: Buffer.from(raw).toString("base64"),
+        _f: field,
+        _v: byte,
+      },
+    );
+
+    assert.deepEqual(
+      result.loaded,
+      { initialized: false, mutable: true },
+      `${field} (${why}) should read back uninitialized and editable`,
+    );
+    assert.equal(result.valid, true, `${field}: ${JSON.stringify(result.issues)}`);
+    assert.equal(result.after, result.byte, `${field} should hold the edit in the image`);
+    assert.equal(result.reply.initialized, true, `${field} should come back initialized`);
+    assert.equal(result.reply.current, result.edit, `${field} should come back as edited`);
+  }
+});
+
 // A RadioSetting holding several values carries mutability on each value, not
 // on the setting: one locked value must not lock its siblings (issue 98).
 test("a multi-value setting reports mutability per value only", async () => {
