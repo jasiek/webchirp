@@ -1,5 +1,24 @@
 # Release Notes
 
+## 2026-11-30
+- A Show empty memories toggle lists every unused memory slot, so a channel can be typed or pasted into any slot; band plans, repeater imports and + now start at the selected channel, and Ctrl+Z/Ctrl+Y undo and redo grid edits (#403).
+- Updated the bundled CHIRP to 75918bed, adding the Boristone BR-3, BridgeCom BCM-220, Kenwood TH-K20 and TM-D750, Weierwei VEV-V6 and VEV-V8 Plus and Yaesu FTX-1 drivers, and fixing BR-3, TM-D700, TM-D750, FT-450, IC-7200, ZT-D9000 and KG-WV50 behaviour (515f23d).
+- `?drivers=quansheng-unofficial` now also offers F4HWN v7.0.0 (#339).
+- PL2303HXN, GT and GE USB cables now open over WebUSB instead of stalling at startup (#396).
+- D-STAR channels keep their URCALL, RPT1/RPT2 and code across a channel edit, image export and upload (#329).
+- A channel's Extra settings can now be edited on an empty memory slot (#398).
+- Band-plan presets now pick the low power tier on radios that name it "L", "Lo" or "L1", such as the FT5D and GA-510 (#391).
+- A negative CSV Offset now stops upload and export as a highlighted cell instead of reaching the radio as a different offset (#338).
+- Upload and binary export now write exactly the rows their check passed, and channels with comments from desktop CHIRP are checked as the upload sees them (#334, #397).
+- CSV import keeps every line that shares a Location so the duplicate is flagged, reports lines CHIRP rejects, and exports rows with blank tone, DTCS, cross mode or step cells (#333, #394, #402).
+- A failed binary import, a CSV loaded during startup and a reopened offline export no longer lose or misreport what was loaded (#328, #331, #332, #400).
+- A binary import, export or upload no longer lands on a radio picked while it ran (#393).
+- Cancelling a repeater query now stops it, so its channels are never inserted later (#327, #401).
+- The grid keeps a typed draft with its channel when the list scrolls or an import replaces it (#392, #399).
+- Settings tabs now open correctly on radios with two groups of the same name, and Save to radio no longer stays blocked after switching radios (#389, #390).
+- The repeater map no longer opens after the pointer has left its Location cell (#395).
+- Contributors now sign a Contributor License Agreement through cla-assistant.io (#405).
+
 ## 2026-11-14
 - Radios with a built-in FFE0/FFE1 Bluetooth UART, tested with the Baofeng UV-5R Mini, can now download and upload directly through Web Bluetooth without a separate adapter (#315).
 - Updated the bundled CHIRP to d99bb227, adding the Wouxun KG-WV50, Zastone ZT-D9000 and BTECH UV-PRO drivers plus the Wouxun KG-945G alias, and fixing FT-450D, IC-V80, Kenwood TK-8160/TK-8180 and Alinco DR-735T behaviour (#316).
