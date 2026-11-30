@@ -560,6 +560,13 @@ export class SerialBridge {
     // delay below apply to the port the transfer will actually use.
     const rate = await this.applyBaudRate(baudRate);
     await this.resetBuffers();
+    // The adapter can go during any await here, and the loss tears the bridge
+    // down under this call: the port is checked again after each one, and
+    // nothing is recorded on a bridge that no longer holds it.
+    const port = this.port;
+    if (!port) {
+      throw this._notConnected();
+    }
     this.lastSignals = {
       dataTerminalReady: Boolean(wantsDtr),
       requestToSend: Boolean(wantsRts),
@@ -567,15 +574,18 @@ export class SerialBridge {
     // Control lines are advisory here: a transport that cannot set them says
     // so in its capabilities, and one that fails anyway must not stop a clone
     // that would otherwise work.
-    if (this.port.capabilities.signals) {
+    if (port.capabilities.signals) {
       try {
-        await this.port.setSignals(this.lastSignals);
+        await port.setSignals(this.lastSignals);
       } catch {
         // Some adapters/browsers may not support control line changes.
       }
     }
     const settle = Math.max(0, Number(settleMs || 0));
     await new Promise((resolve) => setTimeout(resolve, settle));
+    if (this.port !== port) {
+      throw this._notConnected();
+    }
     return {
       prepared: true,
       baudRate: this.baudRate,
@@ -701,6 +711,11 @@ export class SerialBridge {
   // left closed on the reopen route; the caller decides what that means,
   // because the right answer differs between a clone-start re-rate and a
   // mid-clone change.
+  //
+  // The port can be lost during any await here, and the loss tears the
+  // bridge down; whatever this would install afterwards (options, streams)
+  // would then sit on a bridge that no longer holds the port, so it throws
+  // as not connected instead.
   async _reopenPort(
     nextOptions: SerialOpenOptions,
     { preserveBuffer = false }: { preserveBuffer?: boolean } = {},
@@ -716,6 +731,9 @@ export class SerialBridge {
         throw new Error(`The ${port.transport} port declares in-place reconfigure but has no reconfigure()`);
       }
       await port.reconfigure(nextOptions);
+      if (this.port !== port) {
+        throw this._notConnected();
+      }
       this.portOptions = nextOptions;
       if (!preserveBuffer) {
         this.readBuffer = new Uint8Array(0);
@@ -736,7 +754,20 @@ export class SerialBridge {
       // Already closed (a failed reopen being put back), or refusing to; either
       // way it is open() below that decides whether this worked.
     }
+    if (this.port !== port) {
+      throw this._notConnected();
+    }
     await port.open(nextOptions);
+    if (this.port !== port) {
+      // The teardown's close may have run before this open did: close it
+      // again rather than leave it open with nothing holding it.
+      try {
+        await port.close();
+      } catch {
+        // Lost either way; the teardown has already reported it.
+      }
+      throw this._notConnected();
+    }
     this.portOptions = nextOptions;
     this.readBuffer = pending;
     this._takeStreams(port);
