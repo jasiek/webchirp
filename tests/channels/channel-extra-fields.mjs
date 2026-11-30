@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { ensureModule, loadImageFor, readCatalog, sharedHarness } from "../support/chirp.mjs";
+import { ensureModule, loadImageFor, readCatalog, readImage, sharedHarness } from "../support/chirp.mjs";
 
 // The editor behind the grid's Extra column (web/js/ui/channel-extra.ts) needs
 // two things the row sidecar cannot give it: what type each driver extra is,
@@ -232,6 +232,64 @@ test("an extras-only edit is still put through the driver's validation", async (
   });
   assert.equal(result.valid, true, JSON.stringify(result.issues));
   assert.deepEqual(extraIssues(result), []);
+});
+
+// Issue #356: a row with any grid column changed was validated with no extras
+// attached, and the pass with them ran only for rows whose columns were
+// untouched, so a rule that ties a column to an extra never ran on the change
+// that broke it. ft450d warns when a channel's filter width is not one its
+// mode offers. The image predates metadata, so it is loaded through CHIRP's
+// detection rather than the catalog.
+test("a column edit is validated with the channel's extras attached", async () => {
+  const harness = await sharedHarness();
+  await ensureModule(harness, "ft450d");
+  const loaded = await harness.loadCodeplugBinary(await readImage("Yaesu_FT-450D.img"));
+  const index = loaded.rows.findIndex(
+    (row) => row.Mode === "FM" && row.__extra?.bpfilter !== undefined,
+  );
+  assert.ok(index >= 0, "the FT-450D image should hold an FM channel with a filter width");
+  const row = loaded.rows[index];
+
+  // The preflight checks each row on its own, so this one is all it is sent.
+  async function findings(edited) {
+    const result = await harness.runPythonJson(
+      `import json\njson.dumps(validate_rows_for_upload(json.loads(_rows_json), _sid))`,
+      { _rows_json: JSON.stringify([edited]), _sid: loaded.sessionId },
+    );
+    return [...result.issues, ...result.warnings].map((finding) => [
+      finding.column,
+      finding.message,
+    ]);
+  }
+  async function extraFindings(edited) {
+    return (await findings(edited))
+      .filter(([column]) => column === "Extra")
+      .map(([, message]) => message);
+  }
+
+  // The filter the channel already has, under a mode that does not offer it.
+  const modeChanged = await extraFindings({ ...row, Mode: "USB" });
+  assert.equal(modeChanged.length, 1, JSON.stringify(modeChanged));
+  assert.ok(
+    modeChanged[0].startsWith(`Filter width ${row.__extra.bpfilter} is not allowed for mode USB`),
+    modeChanged[0],
+  );
+
+  // A filter its mode does not offer, alongside an edit to another column.
+  const filterChanged = await extraFindings({
+    ...row,
+    Name: "EDITED",
+    __extra: { ...row.__extra, bpfilter: "9.0 kHz" },
+  });
+  assert.equal(filterChanged.length, 1, JSON.stringify(filterChanged));
+  assert.match(filterChanged[0], /^Filter width 9\.0 kHz is not allowed for mode FM/);
+
+  assert.deepEqual(await extraFindings({ ...row, Name: "EDITED" }), []);
+
+  // What the driver says regardless of the extras is said once, on its column.
+  const outOfBand = await findings({ ...row, Frequency: "145.000000" });
+  assert.ok(outOfBand.some(([column]) => column === "Frequency"), JSON.stringify(outOfBand));
+  assert.deepEqual(outOfBand.filter(([column]) => column === "Extra"), []);
 });
 
 // Most drivers that hang extras off a channel (uv5r, h777, btech, anytone...)

@@ -360,29 +360,37 @@ def _row_extra_findings(
     Two things nothing else in the preflight looks at. A stored value the
     driver refuses -- an option this slot does not offer, a number outside its
     range -- is a silent loss at write time: the rest of the channel is written
-    and that one setting keeps the destination's value. And a row whose grid
-    columns match the memory exactly is classified "skip", which returns before
-    ``validate_memory`` is ever called, so a driver with an extras-dependent
-    rule (``hf90`` on scan/selcall, ``ft450d`` on mode/filter, ``ar8200``) never
-    gets to see the combination an extras-only edit produces.
+    and that one setting keeps the destination's value. And the driver's
+    ``validate_memory`` on the channel as it will be written, extras included,
+    for a driver with an extras-dependent rule (``hf90`` on scan/selcall,
+    ``ft450d`` on mode/filter, ``ar8200``). Nothing else gives it that: a row
+    whose grid columns match the memory exactly is classified "skip", which
+    returns before ``validate_memory`` is ever called, and a changed row is
+    validated in ``_prepare_and_validate_memory`` as the row builds it, with
+    no extras at all (issue #356). So a changed row that carries a sidecar is
+    validated again with the extras the write will leave on it: the slot's
+    own, with the sidecar applied. A row without one is left to the driver's
+    defaults (``_apply_row_extras_to_memory``), so it has no extras to judge.
+    The caller drops what the pass without extras already reported.
 
     Applying the sidecar to ``existing`` is safe here in a way it would not be
     in the write path: the preflight builds a throwaway radio and re-reads each
     memory, so the mutated setting objects are discarded with it.
-
-    A changed row re-validates in ``_prepare_and_validate_memory`` already, and
-    re-running it here with the extras attached would report every finding
-    twice; the value check still runs for those rows, which is the half that is
-    genuinely missing.
     """
     if action == "erase":
         return [], []
     target = _extras_target(radio, row, existing, mem, action)
     changed, rejected = _apply_row_extras_to_memory(target, row)
-    if not changed or action != "skip":
+    stored = row.get(ROW_EXTRA_KEY)
+    if action == "set" and isinstance(stored, dict) and stored and target.extra:
+        judged = mem.dupe()
+        judged.extra = target.extra
+    elif action == "skip" and changed:
+        judged = existing
+    else:
         return list(rejected), []
     try:
-        messages = radio.validate_memory(chirp_common.FrozenMemory(existing))
+        messages = radio.validate_memory(chirp_common.FrozenMemory(judged))
     except Exception as exc:
         return [*rejected, str(exc)], []
     warnings, errors = chirp_common.split_validation_msgs(messages)
@@ -481,12 +489,19 @@ def _row_findings(
         # Extras ride on the row, not in a column, so they are checked against
         # the memory they will land on rather than through the column
         # machinery above -- including for a row the change classification
-        # skipped, which an extras-only edit always is.
+        # skipped, which an extras-only edit always is. A changed row is
+        # validated twice, with and without its extras, so what the driver
+        # says either way is reported once, against its column.
         extra_errors, extra_warnings = _row_extra_findings(
             radio, row, existing, mem, action
         )
-        errors.extend((EXTRA_COLUMN, message) for message in extra_errors)
-        warnings.extend((EXTRA_COLUMN, message) for message in extra_warnings)
+        known = {str(message) for message in (*row_errors, *row_warnings)}
+        errors.extend(
+            (EXTRA_COLUMN, message) for message in extra_errors if message not in known
+        )
+        warnings.extend(
+            (EXTRA_COLUMN, message) for message in extra_warnings if message not in known
+        )
         if action == "skip":
             return errors, warnings
     except Exception as exc:
