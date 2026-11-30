@@ -360,6 +360,66 @@ test("a network that never answers falls back to the cache after the timeout", a
   assert.equal(await bodyOf(offline.respond(navigation(SCOPE))), "<p>A</p>");
 });
 
+// The worker as the browser restarts it over the same Cache Storage: nothing
+// held in memory, so its first request reads the offline state again.
+function restartWorker(caches, site, messages = []) {
+  return createOfflineCache({
+    scope: SCOPE,
+    caches,
+    fetch: (input) => site.fetch(input),
+    notify: (message) => messages.push(message),
+    timeoutMs: 20,
+    stallMs: STALL_MS,
+  });
+}
+
+// Make the next open of the offline-state cache fail the way a browser's
+// storage backend sometimes does, and every one after it succeed.
+function failNextStateRead(caches) {
+  const open = caches.open.bind(caches);
+  let failed = false;
+  caches.open = async (name) => {
+    if (!failed && name.endsWith("-state")) {
+      failed = true;
+      throw new DOMException("Unexpected internal error.", "UnknownError");
+    }
+    return open(name);
+  };
+}
+
+test("a state read that fails once does not keep a worker off the network", async () => {
+  const { caches, site, offline } = setup();
+  await offline.sync();
+  failNextStateRead(caches);
+  const restarted = restartWorker(caches, site);
+  site.current = BUILD_B;
+  assert.equal(await bodyOf(restarted.respond(navigation(SCOPE))), "<p>B</p>", "the network still answers");
+
+  // The failed read is not kept: the next request reads the state again and
+  // finds the cached build.
+  site.offline = true;
+  assert.equal(await bodyOf(restarted.respond(navigation(SCOPE))), "<p>A</p>");
+});
+
+test("a sync whose state read fails keeps the cached build and tries again next time", async () => {
+  const { caches, site, offline } = setup();
+  await offline.sync();
+  failNextStateRead(caches);
+  const messages = [];
+  const restarted = restartWorker(caches, site, messages);
+  site.current = BUILD_B;
+  // Taking an unreadable state for none would commit B with no previous
+  // build and prune A's cache, which an open tab may still boot from.
+  const state = await restarted.sync();
+  assert.equal(state.current?.buildHash, BUILD_A.buildHash);
+  assert.equal(messages.at(-1)?.event, "error");
+  assert.ok((await caches.keys()).includes("webchirp-offline-v1-build-aaaaaaaaaa"));
+
+  const resumed = await restarted.sync();
+  assert.equal(resumed.current?.buildHash, BUILD_B.buildHash);
+  assert.equal(resumed.previous?.buildHash, BUILD_A.buildHash);
+});
+
 test("a server that cannot answer just now falls back to the cache", async () => {
   const { site, offline } = setup();
   await offline.sync();
