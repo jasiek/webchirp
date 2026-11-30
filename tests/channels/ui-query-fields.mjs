@@ -463,6 +463,48 @@ test("typing a position redraws the preview, but only after the debounce", async
   assert.ok(tilesIn(previewCanvas).length >= 1);
 });
 
+test("dispose drops a pending redraw, stops watching the card's width and draws nothing after", async (t) => {
+  // jsdom has no ResizeObserver; this one records what the field asks of it.
+  const observers = [];
+  const previous = globalThis.ResizeObserver;
+  globalThis.ResizeObserver = class {
+    constructor() {
+      this.observed = [];
+      this.disconnected = false;
+      observers.push(this);
+    }
+    observe(element) {
+      this.observed.push(element);
+    }
+    disconnect() {
+      this.disconnected = true;
+    }
+  };
+  t.after(() => {
+    globalThis.ResizeObserver = previous;
+  });
+  const { field, latitude, longitude, preview, previewCanvas } = buildPositionField();
+  assert.equal(observers.length, 1);
+  assert.deepEqual(observers[0].observed, [preview]);
+
+  latitude.value = "52.2297";
+  await dispatch(latitude, "input");
+  longitude.value = "21.0122";
+  await dispatch(longitude, "input");
+  field.dispose();
+  await afterPreviewDebounce();
+  assert.equal(tilesIn(previewCanvas).length, 0, "the queued redraw was dropped");
+  assert.equal(observers[0].disconnected, true);
+
+  // The shell closes a form and later rebuilds it, so it may dispose a field
+  // twice; nothing it tells the disposed field draws a map.
+  field.dispose();
+  field.setPosition(51.5072, -0.1276);
+  field.refreshPreview();
+  await afterPreviewDebounce();
+  assert.equal(tilesIn(previewCanvas).length, 0);
+});
+
 test("a locator edit previews the square it decodes to", async () => {
   const { locator, previewCanvas } = buildPositionField();
   locator.value = "IO91WM";
