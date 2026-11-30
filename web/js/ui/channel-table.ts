@@ -224,9 +224,16 @@ export function createChannelTable(ctx: UiContext) {
   // reach it, and restoring copies it again, so the same record can be
   // restored twice. A different codeplug or radio (resetUndoHistory) makes
   // every record meaningless, so those clear the history.
+  interface PendingUndoRow {
+    rowIndex: number;
+    sourceRow: ChannelRow;
+    sourceVersion: number;
+    edits: Array<{ column: string; edit: RowEdit; base: unknown }>;
+  }
   interface UndoRecord {
     label: string;
     rows: ChannelRow[];
+    pending: PendingUndoRow[];
     selected: number[];
     session: unknown;
   }
@@ -240,16 +247,63 @@ export function createChannelTable(ctx: UiContext) {
 
   // The rows as an edit should be able to return to. An untouched claim
   // stands for an empty memory, so it is left out: undoing back to it gives
-  // the empty memory, not a permanent blank channel.
+  // the empty memory, not a permanent blank channel. Any edits still waiting
+  // on the runtime travel with the record so settling updates the snapshot
+  // and restoring before it settles re-submits them for normalization.
   function captureUndoRecord(label: string): UndoRecord {
     const rows = state.currentRows.filter((row) => !isUntouchedClaim(row));
     const selected = new Set(selectedChannelRows());
+    const pending: PendingUndoRow[] = [];
+    rows.forEach((row, rowIndex) => {
+      const edits = pendingEdits.get(row);
+      if (edits && edits.size > 0) {
+        pending.push({
+          rowIndex,
+          sourceRow: row,
+          sourceVersion: rowVersion(row),
+          edits: Array.from(edits, ([column, { edit, base }]) => ({
+            column,
+            edit: structuredClone(edit),
+            base: structuredClone(base),
+          })),
+        });
+      }
+    });
     return {
       label,
       rows: copyRows(rows),
+      pending,
       selected: rows.flatMap((row, index) => (selected.has(row) ? [index] : [])),
       session: state.radioSession,
     };
+  }
+
+  // When an in-flight edit settles, update any undo or redo snapshot that
+  // captured this row at that version so restoring it already holds the
+  // normalized values instead of the raw typed text.
+  function settleUndoRecords(row: ChannelRow, version: number, result: RowEditResult | undefined): void {
+    if (!result) {
+      return;
+    }
+    for (const stack of [undoStack, redoStack]) {
+      for (const record of stack) {
+        if (record.session !== state.radioSession || record.pending.length === 0) {
+          continue;
+        }
+        record.pending = record.pending.filter((entry) => {
+          if (entry.sourceRow !== row || entry.sourceVersion !== version) {
+            return true;
+          }
+          const snapshotRow = record.rows[entry.rowIndex];
+          if (snapshotRow) {
+            for (const cell of result.cells) {
+              snapshotRow[cell.column] = cell.value;
+            }
+          }
+          return false;
+        });
+      }
+    }
   }
 
   function recordUndoStep(label: string): void {
@@ -269,12 +323,29 @@ export function createChannelTable(ctx: UiContext) {
   function restoreUndoRecord(record: UndoRecord): void {
     codeplugGeneration += 1;
     state.currentRows = copyRows(record.rows);
+    for (const entry of record.pending) {
+      const row = state.currentRows[entry.rowIndex];
+      if (!row) {
+        continue;
+      }
+      const restored = new Map<string, { edit: RowEdit; base: unknown }>();
+      for (const { column, edit, base } of entry.edits) {
+        restored.set(column, {
+          edit: structuredClone(edit),
+          base: structuredClone(base),
+        });
+      }
+      if (restored.size > 0) {
+        pendingEdits.set(row, restored);
+      }
+    }
     clearInvalidHighlights();
     selectedRowIndexes = new Set(record.selected);
     selectionAnchorIndex = record.selected[0] ?? null;
     render();
     // The restored rows are new objects, so whatever the driver said about
-    // their earlier selves is gone with them: one call asks again.
+    // their earlier selves is gone with them: one call asks again, and any
+    // rows restored with pending edits are normalized in the same batch.
     void checkRows(state.currentRows);
   }
 
@@ -970,6 +1041,7 @@ export function createChannelTable(ctx: UiContext) {
       row[cell.column] = cell.value;
     }
     pendingEdits.delete(row);
+    settleUndoRecords(row, rowVersion(row), result);
     const rowIdx = state.currentRows.indexOf(row);
     if (rowIdx < 0 || !result) {
       return;
