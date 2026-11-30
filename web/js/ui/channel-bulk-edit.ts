@@ -516,12 +516,22 @@ export function createChannelBulkEdit(ctx: UiContext) {
         return;
       }
       // A value is refused when any selected row refuses it. The column rules
-      // do not depend on the row, so in practice that is all of them.
+      // do not depend on the row, so in practice that is all of them. A row's
+      // answer also carries the verdicts on its pending cell edits, which go
+      // ahead of these (editRequestFor in web/js/ui/channel-table.ts): only a
+      // ticked column's last verdict, the one on this dialog's value, counts.
+      const ticked = new Set(columnWrites.map(({ column }) => column));
       const refused = new Set<string>();
       for (const result of preview.results) {
+        const verdicts = new Map<string, boolean>();
         for (const cell of result.cells) {
-          if (!cell.accepted) {
-            refused.add(cell.column);
+          if (ticked.has(cell.column)) {
+            verdicts.set(cell.column, cell.accepted);
+          }
+        }
+        for (const [column, accepted] of verdicts) {
+          if (!accepted) {
+            refused.add(column);
           }
         }
       }
