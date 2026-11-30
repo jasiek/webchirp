@@ -206,7 +206,7 @@ def _package_imports(
     """Bridge modules this module imports at runtime (TYPE_CHECKING excluded).
 
     ``package`` is the importing module's package inside the bridge, as
-    path parts: () at the top, ("workarounds",) for workarounds/uv5r.py and
+    path parts: () at the top, ("workarounds",) for workarounds/vx8.py and
     workarounds/__init__.py alike."""
     deps: set[str] = set()
     for node in ast.walk(tree):

@@ -74,6 +74,38 @@ def _blank_csv_radio(max_memory: int = 999) -> CSVRadio:
     return radio
 
 
+class _StoredInFileOrder(list[chirp_common.Memory]):
+    """``CSVRadio.memories`` that also keeps every memory stored into it.
+
+    ``CSVRadio._load()`` stores each line it accepts at its Location
+    (``self.memories[mem.number] = mem``), so a later line naming the same
+    Location silently replaces an earlier one (issue #319). Watching those
+    stores keeps every accepted line, in file order, while the parsing, the
+    lines it skips and the errors it reports all stay CHIRP's own.
+    """
+
+    def __init__(self, memories: list[chirp_common.Memory]) -> None:
+        super().__init__(memories)
+        self.stored: list[chirp_common.Memory] = []
+
+    def __setitem__(self, index: Any, value: Any) -> None:
+        if not isinstance(index, slice):
+            self.stored.append(value)
+        super().__setitem__(index, value)
+
+
+def _parsed_csv_memories(radio: CSVRadio, csv_text: str) -> list[chirp_common.Memory]:
+    """Every memory the CSV driver accepts from ``csv_text``, none overwritten.
+
+    Ordered by Location as the driver's own list is; lines sharing a Location
+    keep the file's order, so the upload preflight flags the later one.
+    """
+    stores = _StoredInFileOrder(radio.memories)
+    radio.memories = stores
+    radio.load_from(csv_text)
+    return sorted(stores.stored, key=lambda mem: mem.number)
+
+
 # DVMemory attribute -> the grid column that shows it. A D-STAR channel is a
 # chirp_common.DVMemory, and these four Memory.CSV_FORMAT columns are the only
 # place a row holds its routing, so they carry it both ways: read off the
@@ -136,6 +168,20 @@ def _row_from_memory(mem: chirp_common.Memory) -> Row:
     return dict(zip(CSV_HEADERS, _row_text_values(mem)))
 
 
+def _read_memory(radio: chirp_common.Radio, number: int) -> chirp_common.Memory:
+    """Read one memory as CHIRP's editor sees it, external properties included.
+
+    Clone-mode radios keep comments outside driver memory, in the image
+    metadata; get_memory_extra is the post-read hook desktop CHIRP applies
+    so they appear on the memory like any other field. Raises whatever the
+    driver raises, so callers decide how a decode failure is recorded.
+    """
+    mem = radio.get_memory(number)
+    if isinstance(radio, chirp_common.ExternalMemoryProperties):
+        mem = radio.get_memory_extra(mem)
+    return mem
+
+
 def parse_csv(csv_text: str, session_id: str = "") -> dict[str, Any]:
     """RPC: parse CSV content with CHIRP's CSV driver and return row dictionaries.
 
@@ -151,12 +197,13 @@ def parse_csv(csv_text: str, session_id: str = "") -> dict[str, Any]:
     # relabelled without counting as an adjustment.
     own_levels = _power_levels_by_label(levels)
     radio = _blank_csv_radio()
-    radio.load_from(csv_text)
+    # Parse before reading radio.errors: load_from() is what fills it.
+    memories = _parsed_csv_memories(radio, csv_text)
     rows: Rows = []
     errors = [str(error) for error in radio.errors]
     power_adjusted = 0
 
-    for mem in radio.memories:
+    for mem in memories:
         if mem.empty:
             continue
         if mem.offset < 0:
@@ -345,6 +392,22 @@ def _apply_row_dv_fields(mem: chirp_common.DVMemory, vals: Sequence[Any]) -> Non
         raise RuntimeUnsupportedError(f"DVCODE {code} is not valid")
 
 
+# Columns CHIRP's CSV parser cannot take blank (float(""), parse_cross_mode(""),
+# a DTCS polarity outside its valid list, or a None DTCS code that
+# Memory.to_csv() then cannot format). The grid leaves
+# them blank when the driver's matching valid_* list is empty, so they get the
+# value a blank Memory() carries, as _memory_from_row_values() keeps it.
+_BLANK_MEMORY_DEFAULT_COLUMNS = (
+    "rToneFreq",
+    "cToneFreq",
+    "DtcsCode",
+    "RxDtcsCode",
+    "DtcsPolarity",
+    "CrossMode",
+    "TStep",
+)
+
+
 def _coerce_csv_vals_for_chirp(vals: Sequence[Any]) -> list[Any]:
     """Patch CSV fields CHIRP treats as required numerics."""
     out = list(vals)
@@ -354,6 +417,11 @@ def _coerce_csv_vals_for_chirp(vals: Sequence[Any]) -> list[Any]:
     offset_text = str(out[offset_idx] or "").strip()
     if freq_text and not offset_text:
         out[offset_idx] = "0.000000"
+    defaults = chirp_common.Memory().to_csv()
+    for header in _BLANK_MEMORY_DEFAULT_COLUMNS:
+        index = CSV_HEADERS.index(header)
+        if index < len(out) and not str(out[index] or "").strip():
+            out[index] = defaults[index]
     return out
 
 

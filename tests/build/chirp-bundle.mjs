@@ -14,6 +14,7 @@ import { inflateRawSync } from "node:zlib";
 import {
   buildChirpBundle,
   CHIRP_BUNDLE_EXCLUDED_DIRS,
+  CHIRP_BUNDLE_EXCLUDED_MODULES,
   collectChirpBundleFiles,
   createZipArchive,
   resolveChirpPackageDir,
@@ -92,6 +93,10 @@ test("the archive holds the package and its drivers and nothing from the exclude
     assert.match(name, /^chirp\/(?:[A-Za-z0-9_]+|drivers\/[A-Za-z0-9_]+)\.py$/, name);
     const [, top] = name.split("/");
     assert.ok(!CHIRP_BUNDLE_EXCLUDED_DIRS.includes(top), `${name} comes from an excluded tree`);
+    assert.ok(
+      !CHIRP_BUNDLE_EXCLUDED_MODULES.includes(top.replace(/\.py$/, "")),
+      `${name} is an excluded module`,
+    );
   }
   // Guard the exclusion list against a submodule that grows a directory the
   // list does not know: every directory on disk is either shipped or named.
@@ -110,7 +115,10 @@ test("the archive holds the package and its drivers and nothing from the exclude
 // driver that starts importing chirp.sources on the next pin fails here and
 // not in a user's browser.
 test("nothing in the archive imports from an excluded tree", () => {
-  const excluded = CHIRP_BUNDLE_EXCLUDED_DIRS.filter((name) => name !== "__pycache__");
+  const excluded = [
+    ...CHIRP_BUNDLE_EXCLUDED_DIRS.filter((name) => name !== "__pycache__"),
+    ...CHIRP_BUNDLE_EXCLUDED_MODULES,
+  ];
   const importPattern = new RegExp(
     `^\\s*(?:from\\s+chirp\\.(?:${excluded.join("|")})\\b|from\\s+chirp\\s+import\\s+[^\\n]*\\b(?:${excluded.join("|")})\\b|import\\s+chirp\\.(?:${excluded.join("|")})\\b)`,
     "m",

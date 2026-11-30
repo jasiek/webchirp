@@ -193,6 +193,32 @@ json.dumps({
     assert.match(result.csvText, /0\.000000/);
   });
 
+  // A driver whose valid_tuning_steps, valid_tones, valid_cross_modes,
+  // valid_dtcs_codes or valid_dtcs_pols is empty gives those columns no
+  // default, so a new row leaves them blank (issue #343).
+  await t.test("blank tone, DTCS, cross mode and step cells export as Memory defaults", async () => {
+    const rows = makeChannelRows().map((row) => ({
+      ...row,
+      rToneFreq: "",
+      cToneFreq: "",
+      DtcsCode: "",
+      RxDtcsCode: "",
+      DtcsPolarity: "",
+      CrossMode: "",
+      TStep: "",
+    }));
+    const result = await harness.runPythonJson(
+      `
+_csv = normalize_rows(json.loads(_rows_json), _sid)
+json.dumps({"lines": _csv.splitlines()})
+      `,
+      { _rows_json: JSON.stringify(rows), _sid: sessionId },
+    );
+
+    const [first] = result.lines.slice(1);
+    assert.match(first, /^1,PMR01,446\.006250,,0\.000000,,88\.5,88\.5,023,NN,023,Tone->Tone,NFM,5\.00,/);
+  });
+
   await t.test("UI-style PMR frequencies are parseable from channel list values", async () => {
     const rows = makeChannelRows({ frequencies: PMR446_FREQS_5DP });
     const result = await harness.runPythonJson(
@@ -231,7 +257,7 @@ _apply_rows_to_radio_instance(_radio, _rows)
 _roundtrip, _, _ = _radio_rows_from_instance(_radio)
 _locations = sorted(int(_r.get("Location", 0) or 0) for _r in _roundtrip)
 _powers = {str(_r.get("Location", "")): str(_r.get("Power", "")) for _r in _roundtrip}
-_image = _radio.get_mmap().get_byte_compatible().get_packed()
+_image = _radio.get_mmap().get_packed()
 json.dumps({
     "memorySize": _size,
     "imageSize": len(_image),
@@ -449,7 +475,7 @@ _existing.duplex = "off"
 _existing.offset = 0
 _existing.mode = "NFM"
 _radio.set_memory(_existing)
-_image = _radio.get_mmap().get_byte_compatible().get_packed()
+_image = _radio.get_mmap().get_packed()
 _session = open_radio_session(_module, _class_name)
 _session.record_image(bytes(_image), _radio_cls, ImageOrigin.FILE)
 _readable_rows, _, _ = _radio_rows_from_instance(_radio)
@@ -523,7 +549,7 @@ _rows = json.loads(_rows_json)
 _radio_cls = _import_radio_class(_sel_module, _sel_class)
 _radio = _radio_cls(memmap.MemoryMapBytes(bytes(_radio_cls._memsize)))
 _apply_rows_to_radio_instance(_radio, _rows)
-_image = _radio.get_mmap().get_byte_compatible().get_packed()
+_image = _radio.get_mmap().get_packed()
 _session = open_radio_session(_sel_module, _sel_class)
 _session.record_image(bytes(_image), _radio_cls, ImageOrigin.FILE)
 _rows[0]["Frequency"] = ""

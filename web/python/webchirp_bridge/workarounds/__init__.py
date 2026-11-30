@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from webchirp_bridge.workarounds import ft1d, kguv9dplus, uv5r, vx8
+from webchirp_bridge.workarounds import ft1d, kguv9dplus, vx8
 
 if TYPE_CHECKING:
     import types
@@ -29,7 +29,7 @@ def _class_keys(workaround: types.ModuleType) -> list[tuple[str, str]]:
     """The (CHIRP module, class name) pairs a workaround submodule applies to.
 
     The submodule is named after the driver module it works around, so
-    ``workarounds/uv5r.py`` names classes of ``chirp.drivers.uv5r``.
+    ``workarounds/vx8.py`` names classes of ``chirp.drivers.vx8``.
     """
     driver_module = "chirp.drivers." + workaround.__name__.rsplit(".", 1)[1]
     return [(driver_module, name) for name in workaround.CLASSES]
@@ -44,21 +44,6 @@ def _for_class(
         if found is not None:
             return found
     return None
-
-
-# The sync_out hook's workarounds: each one runs the driver's sync_out itself.
-_SYNC_OUT: dict[tuple[str, str], Callable[[chirp_common.CloneModeRadio], None]] = {
-    key: uv5r.sync_out for key in _class_keys(uv5r)
-}
-
-
-def sync_out(radio: chirp_common.CloneModeRadio) -> None:
-    """Upload with the driver's sync_out, through its class's workaround if it has one."""
-    workaround = _for_class(_SYNC_OUT, type(radio))
-    if workaround is None:
-        radio.sync_out()
-    else:
-        workaround(radio)
 
 
 # The get_settings hook's workarounds: each one reads the driver's settings
