@@ -22,6 +22,7 @@ import type { ServerResponse } from "node:http";
 
 import * as esbuild from "esbuild";
 
+import { resolveRequestPath } from "./dev-server-paths.ts";
 import { defaultDevServerPort } from "./dev-server-port.ts";
 import { fillTurnstileBypassToken, readTurnstileBypassToken } from "./dev-turnstile-bypass.ts";
 
@@ -52,19 +53,6 @@ const MIME_BY_EXT: Readonly<Record<string, string>> = {
   ".xml": "application/xml; charset=utf-8",
   ".zip": "application/zip",
 };
-
-function resolveRequestPath(urlPath: string): string | null {
-  const cleanPath = decodeURIComponent(urlPath.split("?")[0] || "/");
-  const normalizedPath = cleanPath.startsWith("/web/")
-    ? cleanPath.slice("/web".length)
-    : cleanPath;
-  const requested = normalizedPath === "/" ? "/index.html" : normalizedPath;
-  const fsPath = path.resolve(webRootDir, `.${requested}`);
-  if (!fsPath.startsWith(webRootDir)) {
-    return null;
-  }
-  return fsPath;
-}
 
 // Transformed .ts sources by path, each with the mtime it was built from, so a
 // reload after an edit rebuilds only the file that changed.
@@ -113,14 +101,15 @@ const server = createServer((req, res) => {
     return;
   }
 
-  const filePath = resolveRequestPath(req.url || "/");
-  if (!filePath) {
+  const resolved = resolveRequestPath(webRootDir, req.url || "/");
+  if ("status" in resolved) {
     applyIsolationHeaders(res);
-    res.statusCode = 403;
+    res.statusCode = resolved.status;
     res.setHeader("Content-Type", "text/plain; charset=utf-8");
-    res.end("Forbidden");
+    res.end(resolved.status === 400 ? "Bad Request" : "Forbidden");
     return;
   }
+  const { filePath } = resolved;
 
   let stat;
   try {
