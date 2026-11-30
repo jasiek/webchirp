@@ -144,6 +144,77 @@ test("a lost port is reported even when its close never settles", async (t) => {
   assert.equal(lost.length, 1, "a loss already reported is not reported again");
 });
 
+// prepareClone() awaits the re-rate, the buffer clear, the control lines and
+// the settle delay, and the adapter can go at any of them. Each await is a
+// window in which the loss tears the bridge down under the clone; the clone
+// has to stop there as not connected, not run on into a port it no longer
+// holds (a TypeError) or report a prepared port at 0 baud, and nothing it
+// does after the loss may be left on the torn-down bridge.
+const LOSS_DURING_PREPARE = [
+  {
+    name: "the buffer clear",
+    baudRate: 9600,
+    rig: (port) => {
+      port.discardInput = async () => {
+        port.unplug();
+      };
+    },
+  },
+  {
+    name: "an in-place re-rate",
+    baudRate: 57600,
+    capabilities: { framing: true, signals: true, reconfigure: "update" },
+    rig: (port) => {
+      port.reconfigure = async () => {
+        port.unplug();
+      };
+    },
+  },
+  {
+    name: "a reopening re-rate",
+    baudRate: 57600,
+    rig: (port) => {
+      const open = port.open;
+      port.open = async (options) => {
+        await open(options);
+        if (port.opens.length === 2) {
+          port.unplug();
+        }
+      };
+    },
+  },
+  {
+    name: "the control lines",
+    baudRate: 9600,
+    rig: (port) => {
+      port.setSignals = async () => {
+        port.unplug();
+      };
+    },
+  },
+];
+
+for (const { name, baudRate, capabilities, rig } of LOSS_DURING_PREPARE) {
+  test(`a port lost during ${name} stops prepareClone() as not connected`, async (t) => {
+    const port = makeRecordingPort(capabilities ? { capabilities } : {});
+    // Rigged before the open: an in-place transport has to bring its
+    // reconfigure() to the contract check.
+    rig(port);
+    const { bridge, lost } = await openContractBridge(t, port);
+
+    await assert.rejects(() => bridge.prepareClone(true, true, 10, baudRate), /Port is not connected/);
+    await tick();
+
+    assert.deepEqual(lost, [{ deviceName: "USB VID:PID 0x0403:0x6015" }]);
+    assert.equal(bridge.port, null);
+    assert.equal(bridge.writer, null, "no writer is left on a port the bridge let go of");
+    assert.equal(bridge.reader, null);
+    assert.equal(bridge.portOptions, null);
+    assert.equal(bridge.lastSignals, null);
+    assert.equal(port.closed, true);
+  });
+}
+
 // The backstop for a path nobody has found yet: a teardown that skipped the
 // report stands in for it. The call that finds the port gone reports it, so
 // the clone buttons go after one failed attempt instead of never.
