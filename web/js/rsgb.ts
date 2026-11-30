@@ -368,8 +368,8 @@ export async function fetchRsgbRecords({
 export function dedupeRsgbRecords(records: readonly RsgbRecord[] | null | undefined): RsgbRecord[] {
   const seen = new Map<string, RsgbRecord>();
   for (const record of records || []) {
-    const id = Number(record?.id);
-    const key = Number.isFinite(id)
+    const id = rsgbId(record?.id);
+    const key = id !== null
       ? `id:${id}`
       : `k:${record?.repeater}|${record?.band}|${record?.tx}|${record?.rx}`;
     if (!seen.has(key)) {
@@ -377,6 +377,16 @@ export function dedupeRsgbRecords(records: readonly RsgbRecord[] | null | undefi
     }
   }
   return Array.from(seen.values());
+}
+
+// Only a number or a numeric string is an id. Number() reads null, false and a
+// blank string as 0, which would key every id-less record as one.
+function rsgbId(value: unknown): number | null {
+  if (typeof value !== "number" && (typeof value !== "string" || value.trim() === "")) {
+    return null;
+  }
+  const id = Number(value);
+  return Number.isFinite(id) ? id : null;
 }
 
 // Mode flags carry an access code for some modes ("M:1" is DMR colour code 1),

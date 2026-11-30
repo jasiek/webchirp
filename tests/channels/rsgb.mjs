@@ -310,6 +310,21 @@ test("dedupeRsgbRecords keys on id and keeps distinct ports of one callsign", ()
   // Records with no usable id fall back to a callsign/band/frequency key.
   const noIds = dedupeRsgbRecords([record({ id: null }), record({ id: null })]);
   assert.equal(noIds.length, 1);
+
+  // A missing or blank id is no id: it must not become id 0, which would fold
+  // every id-less repeater into the first one and into a record whose id is 0.
+  for (const missing of [null, undefined, "", "  ", false]) {
+    const kept = dedupeRsgbRecords([
+      record({ id: 0, repeater: "GB3ZZ", tx: 50840000, rx: 51340000, band: "6M" }),
+      record({ id: missing, repeater: "GB3EK", tx: 145662500 }),
+      record({ id: missing, repeater: "GB3KM", band: "70CM", tx: 433100000, rx: 434700000 }),
+    ]);
+    assert.deepEqual(
+      kept.map((entry) => entry.repeater),
+      ["GB3ZZ", "GB3EK", "GB3KM"],
+      `id ${JSON.stringify(missing)}`,
+    );
+  }
 });
 
 test("filterRsgbRecords applies distance, band, mode and status", () => {
