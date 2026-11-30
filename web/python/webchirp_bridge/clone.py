@@ -195,7 +195,7 @@ def _upload_selected_radio_sync(
     # image with that class.
     image_cls = session.image_cls
     radio = session.radio_instance()
-    _apply_rows_to_radio_instance(radio, rows, session)
+    replaced = _apply_rows_to_radio_instance(radio, rows, session)
     settings_result = _validate_and_apply_radio_settings(
         radio, settings_groups or [], apply_changes=True
     )
@@ -206,6 +206,7 @@ def _upload_selected_radio_sync(
     radio.set_pipe(_new_serial_pipe(image_cls, transport))
     radio.sync_out()
     session.record_radio(radio, session.image_origin)
+    session.record_unreadable_channels(session.unreadable_channels - replaced)
     return {"uploaded": True, "settings": settings_result["settings"]}
 
 

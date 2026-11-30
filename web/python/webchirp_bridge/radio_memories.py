@@ -38,6 +38,7 @@ from webchirp_bridge.row_validation import (
     _erased_copy,
     _immutable_policy_errors,
     _memory_slot_key,
+    _memory_to_overwrite,
     _prepare_row_change,
     _row_location,
 )
@@ -197,7 +198,7 @@ def _read_radio_payload(
 
 def _apply_rows_to_radio_instance(
     radio: chirp_common.Radio, rows: Rows, session: Optional[RadioSession] = None
-) -> None:
+) -> set[int]:
     """Validate editable rows, then apply them to a radio instance.
 
     ``session`` is the one the radio was rebuilt from, when there is one: it
@@ -212,11 +213,17 @@ def _apply_rows_to_radio_instance(
     binary export reports these, and every value the driver refuses, as
     cells; this is the check that still holds for a caller that ran none, such
     as the agent CLI, or rows that changed after their preflight.
+
+    Returns the session's unreadable channels a row was written over. Those
+    decode now, but only in ``radio``: the caller drops them from the session
+    once ``radio`` is the session's image.
     """
     level_map = _level_map_for_radio(radio, session)
     valid_numbers = set(_iter_memory_numbers(radio))
+    unreadable = session.unreadable_channels if session else frozenset()
     seen_numbers = set()
     seen_slots: dict[int, int] = {}
+    replaced: set[int] = set()
     unreadable_erase_slots: dict[str, list[int]] = {}
     for row_index, row in enumerate(rows):
         number = _row_location(row)
@@ -245,7 +252,7 @@ def _apply_rows_to_radio_instance(
         # the flattened grid row, before deciding whether a write is allowed.
         # External properties participate in row equality and immutable-field
         # validation even though the driver memory itself does not contain them.
-        existing = _read_memory(radio, number)
+        existing = _memory_to_overwrite(radio, number, unreadable)
         vals = [str(row.get(h, "") or "") for h in CSV_HEADERS]
         vals = _coerce_csv_vals_for_chirp(vals)
         vals[0] = str(number)
@@ -278,12 +285,14 @@ def _apply_rows_to_radio_instance(
             _apply_row_extras(radio, number, row)
             if isinstance(radio, chirp_common.ExternalMemoryProperties):
                 radio.set_memory_extra(mem)
+            if number in unreadable:
+                replaced.add(number)
 
     # A slot that failed to decode on download was never offered to the user, so
     # its absence from the rows is not a deletion and must not be treated as one.
     # A row the user did supply for that number still writes normally: explicit
     # intent is in seen_numbers and never reaches this loop.
-    protected = (session.unreadable_channels if session else set()) - seen_numbers
+    protected = set(unreadable) - seen_numbers
     undeletable_slots: dict[str, list[int]] = {}
     for number in sorted(valid_numbers - seen_numbers - protected):
         # Omitted rows mean erase. Read first so immutable special channels are
@@ -312,6 +321,11 @@ def _apply_rows_to_radio_instance(
             continue
         _erase_memory(radio, number)
 
+    if replaced:
+        _log_debug(
+            f"Channels {_format_channel_numbers(sorted(replaced))} could not be "
+            f"decoded when this image was read and were written over by their rows"
+        )
     if protected:
         _log_debug(
             f"Channels {_format_channel_numbers(sorted(protected))} were left "
@@ -327,3 +341,4 @@ def _apply_rows_to_radio_instance(
         "are missing from the channel list but were kept, because the driver "
         "does not allow erasing them",
     )
+    return replaced

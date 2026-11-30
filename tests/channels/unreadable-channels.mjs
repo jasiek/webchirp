@@ -119,6 +119,115 @@ json.dumps({
 })
 `;
 
+// Issue #357: a row the user supplies for a memory that would not decode is
+// their replacement for it, as desktop CHIRP lets one be written over an
+// error row. The slot fails to decode for as long as it holds the image's
+// bytes, so once the row is written it reads back like any other. Before,
+// the per-edit check and the preflight reported the decode failure on the
+// row, and the write raised it.
+const REPLACEMENT_PROBE = `
+import base64, json
+
+ensure_radio_module("uv5r")
+
+_clean = load_image_base64(_image_b64)
+_target = int(_clean["rows"][0]["Location"])
+_cls = _import_radio_class(_clean["module"], _clean["className"])
+_corrupt = resolve_session(_clean["sessionId"]).radio_instance().get_raw_memory(_target)
+_real_get_memory = _cls.get_memory
+def _corrupt_get_memory(self, number, *args, **kwargs):
+    if int(number) == _target and self.get_raw_memory(_target) == _corrupt:
+        raise ValueError("simulated corrupt memory")
+    return _real_get_memory(self, number, *args, **kwargs)
+
+def _attempt(_frequency):
+    _loaded = load_image_base64(_image_b64)
+    _sid = _loaded["sessionId"]
+    _row = dict(_clean["rows"][0], Name="FIXED", Frequency=_frequency)
+    _rows = _loaded["rows"] + [_row]
+    _checked = normalize_and_validate_rows(_sid, [{"row": _row, "edits": []}])["rows"][0]
+    _preflight = validate_rows_for_upload(_rows, _sid)
+    try:
+        _exported = export_image_base64(_sid, _rows, [])
+    except Exception as _exc:
+        return {"loadedUnreadable": _loaded["unreadableChannels"], "checked": _checked,
+                "preflight": _preflight, "exportError": repr(_exc)}
+    _after = load_image_base64(_exported["imageBase64"])
+    _after_row = next((_r for _r in _after["rows"] if int(_r["Location"]) == _target), None)
+    return {
+        "loadedUnreadable": _loaded["unreadableChannels"],
+        "checked": _checked,
+        "preflight": _preflight,
+        "exportError": None,
+        "sessionUnreadable": resolve_session(_sid).describe()["unreadableChannels"],
+        "afterUnreadable": _after["unreadableChannels"],
+        "afterRow": _after_row,
+    }
+
+# The upload writes the same rows the same way; only the radio end of it is
+# stubbed, since there is no radio to clone to.
+def _attempt_upload():
+    _loaded = load_image_base64(_image_b64)
+    _session = resolve_session(_loaded["sessionId"])
+    _row = dict(_clean["rows"][0], Name="FIXED", Frequency="146.520000")
+    _upload_selected_radio_sync(_session, _loaded["rows"] + [_row], [])
+    _after = load_image_base64(base64.b64encode(_session.image).decode())
+    return {
+        "sessionUnreadable": _session.describe()["unreadableChannels"],
+        "afterUnreadable": _after["unreadableChannels"],
+    }
+
+import webchirp_bridge.clone as _clone
+_real_prepare = _clone._prepare_clone_session
+_real_pipe = _clone._new_serial_pipe
+_real_sync_out = _cls.sync_out
+_cls.get_memory = _corrupt_get_memory
+_cls.sync_out = lambda self: None
+_clone._prepare_clone_session = lambda radio_cls: ""
+_clone._new_serial_pipe = lambda radio_cls, transport="": None
+try:
+    _replaced = _attempt("146.520000")
+    _blank = _attempt("")
+    _uploaded = _attempt_upload()
+finally:
+    _cls.get_memory = _real_get_memory
+    _cls.sync_out = _real_sync_out
+    _clone._prepare_clone_session = _real_prepare
+    _clone._new_serial_pipe = _real_pipe
+
+json.dumps({"target": _target, "replaced": _replaced, "blank": _blank, "uploaded": _uploaded})
+`;
+
+test("a row supplied for a memory that would not decode replaces it", async () => {
+  const harness = await sharedHarness(FRESH_RUNTIME);
+  const raw = await readImage(FIXTURE_IMAGE);
+  const { target, replaced, blank, uploaded } = await harness.runPythonJson(REPLACEMENT_PROBE, {
+    _image_b64: raw.toString("base64"),
+  });
+
+  // Without this the rest passes vacuously: the slot has to fail to decode.
+  assert.deepEqual(replaced.loadedUnreadable, [target]);
+
+  assert.deepEqual(replaced.checked.issues, [], "the per-edit check should accept the row");
+  assert.equal(replaced.preflight.valid, true, JSON.stringify(replaced.preflight.issues));
+  assert.equal(replaced.exportError, null);
+  assert.equal(replaced.afterRow?.Name, "FIXED");
+  assert.equal(replaced.afterRow?.Frequency, "146.520000");
+  assert.deepEqual(replaced.afterUnreadable, [], "the written slot should decode");
+  assert.deepEqual(replaced.sessionUnreadable, [], "the session should stop protecting it");
+
+  // A row that clears the Frequency writes nothing there, so the slot is
+  // still the one that would not decode, and still protected.
+  assert.deepEqual(blank.checked.issues, []);
+  assert.equal(blank.preflight.valid, true, JSON.stringify(blank.preflight.issues));
+  assert.equal(blank.exportError, null);
+  assert.deepEqual(blank.afterUnreadable, [target]);
+  assert.deepEqual(blank.sessionUnreadable, [target]);
+
+  assert.deepEqual(uploaded.afterUnreadable, [], "the uploaded slot should decode");
+  assert.deepEqual(uploaded.sessionUnreadable, [], "an upload should stop protecting it too");
+});
+
 test("a channel that failed to decode survives export even when the failure does not repeat", async () => {
   const harness = await sharedHarness(FRESH_RUNTIME);
   const raw = await readImage(FIXTURE_IMAGE);
