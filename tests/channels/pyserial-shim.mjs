@@ -115,6 +115,37 @@ json.dumps({
   assert.equal(result.emptyWritten, 0);
 });
 
+// pyserial's read(size) returns b"" for a size of 0 or less without touching
+// the port. kguv920pa reads a frame body of the length its header gives, then
+// the checksum byte; a zero-length body read here took the checksum, and the
+// checksum read then timed out (issue #354).
+test("shim pipe read() of nothing returns b'' without reading the port", async (t) => {
+  const harness = await sharedHarness();
+  const counts = [];
+  harness.serialBridge.readBytes = async (count) => {
+    counts.push(count);
+    return [0x5a];
+  };
+  t.after(() => {
+    // The stub's own readBytes is on its prototype.
+    delete harness.serialBridge.readBytes;
+  });
+
+  const result = await harness.runPythonJson(
+    `
+_pipe = WebSerialPipe()
+json.dumps({
+  "zero": list(_pipe.read(0)),
+  "negative": list(_pipe.read(-1)),
+  "one": list(_pipe.read(1)),
+})
+    `,
+  );
+
+  assert.deepEqual(result, { zero: [], negative: [], one: [0x5a] });
+  assert.deepEqual(counts, [1], "only the one-byte read may reach the port");
+});
+
 test("puxing_px888k pipewrite accepts the shim pipe", async () => {
   const harness = await sharedHarness();
   const result = await harness.runPythonJson(
