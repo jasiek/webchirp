@@ -11,9 +11,10 @@ export type ResolvedRequestPath = { filePath: string } | { status: 400 | 403 };
  * string, percent-decoded, with a leading /web/ dropped (the pages are also
  * reachable as /web/...) and / meaning index.html. A path that is not valid
  * percent-encoding is a 400 -- decodeURIComponent throws on it, and a throw
- * here would end the server process -- and one that resolves outside rootDir
- * is a 403. Containment compares whole path segments, so a sibling directory
- * whose name starts with the root's (web-other beside web) stays out.
+ * here would end the server process -- and one that does not resolve to a path
+ * below rootDir (the root itself included) is a 403. Containment compares whole
+ * path segments, so a sibling directory whose name starts with the root's
+ * (web-other beside web) stays out.
  * @param rootDir The directory being served.
  * @param url The request's URL as it arrived (req.url).
  */
@@ -30,7 +31,9 @@ export function resolveRequestPath(rootDir: string, url: string): ResolvedReques
     : cleanPath;
   const requested = normalizedPath === "/" ? "/index.html" : normalizedPath;
   const filePath = path.resolve(root, `.${requested}`);
-  if (filePath !== root && !filePath.startsWith(root + path.sep)) {
+  // One startsWith test, so CodeQL's path-injection check sees the guard: the
+  // root itself fails it too, which is the 403 a directory gets anyway.
+  if (!filePath.startsWith(root + path.sep)) {
     return { status: 403 };
   }
   return { filePath };

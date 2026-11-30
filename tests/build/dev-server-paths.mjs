@@ -38,8 +38,10 @@ for (const url of [
   "/web/../web-other/secret.txt",
   "/../etc/passwd",
   "/%2e%2e/%2e%2e/etc/passwd",
+  "/.",
+  "/web/..",
 ]) {
-  test(`${url} leaves the root and is a 403`, () => {
+  test(`${url} is outside the files under the root and is a 403`, () => {
     assert.deepEqual(resolveRequestPath(ROOT, url), { status: 403 });
   });
 }
