@@ -319,6 +319,9 @@ export function createCodeplugIo(ctx: UiContext) {
       "img",
     );
     downloadBlob(fileName, new Blob([bytes], { type: "application/octet-stream" }));
+    // A memory that would not decode, and that a row now fills, is an
+    // ordinary one in the image just saved.
+    await ctx.catalog.refreshUnreadableChannels(session, "binary export");
     trackEvent("codeplug_export", {
       ...radioEventParams(radio),
       ...codeplugParams(state),
