@@ -2598,8 +2598,9 @@ export function createChannelTable(ctx: UiContext) {
     notifySelectionChanged();
   }
 
-  // Record per-cell issues reported by the upload preflight. Returns how many
-  // cells were highlighted so the caller can decide whether to re-render.
+  // Record per-cell issues reported by the upload preflight, and return how
+  // many cells were highlighted. Like clearInvalidHighlights(), it changes
+  // only the record; the caller renders the grid to show it.
   function applyValidationIssues(issues: readonly RowIssue[] | null | undefined): number {
     let applied = 0;
     for (const issue of issues || []) {
