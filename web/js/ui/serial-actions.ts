@@ -917,6 +917,9 @@ export function createSerialActions(ctx: UiContext) {
         ctx.settings.setGroups(uploadResult.settings);
         ctx.settings.clearInvalid();
         ctx.settings.render();
+        // A memory that would not decode, and that a row now fills, is an
+        // ordinary one on the radio.
+        await ctx.catalog.refreshUnreadableChannels(session, "upload");
       }
       log.setStatus(`${makeModelLabel(radio)} upload complete.`);
       // codeplug_source is the question this event exists to answer on the
