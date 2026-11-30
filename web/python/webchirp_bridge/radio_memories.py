@@ -39,6 +39,7 @@ from webchirp_bridge.row_validation import (
     _immutable_policy_errors,
     _memory_slot_key,
     _prepare_row_change,
+    _row_extra_findings,
     _row_location,
 )
 from webchirp_bridge.runtime_errors import RuntimeUnsupportedError
@@ -265,6 +266,24 @@ def _apply_rows_to_radio_instance(
             if extras_changed:
                 radio.set_memory(existing)
             continue
+        if action == "set":
+            # What the driver says of the channel with its extras attached,
+            # which the pass above, on the row-built memory alone, never
+            # sees: the preflight's own check (_row_extra_findings). A value
+            # the driver refuses is left to _apply_row_extras, which logs it
+            # and writes the rest of the channel.
+            _refused, extra_errors, extra_warnings = _row_extra_findings(
+                radio, row, existing, mem, action
+            )
+            known = {str(message) for message in (*validation_errors, *warnings)}
+            validation_errors = [
+                *validation_errors,
+                *(error for error in extra_errors if error not in known),
+            ]
+            warnings = [
+                *warnings,
+                *(warning for warning in extra_warnings if warning not in known),
+            ]
         if validation_errors:
             raise RuntimeUnsupportedError(
                 f"Channel {number}: {'; '.join(str(error) for error in validation_errors)}"
