@@ -360,6 +360,21 @@ test("a network that never answers falls back to the cache after the timeout", a
   assert.equal(await bodyOf(offline.respond(navigation(SCOPE))), "<p>A</p>");
 });
 
+test("a network that sends headers and then stalls falls back to the cache after the timeout", { timeout: 5000 }, async () => {
+  // fetch() resolves at the headers, so a timeout on it alone would hand the
+  // page a body that never finishes while a complete copy sits in the cache.
+  const { site, offline } = setup();
+  await offline.sync();
+  site.stalledBodies.add(`${SCOPE}index.html`);
+  site.stalledBodies.add(`${SCOPE}radio-catalog.json`);
+  // The source is checked before the body is read: a stalled body never ends.
+  const page = offline.respond(navigation(`${SCOPE}index.html`), { clientId: "stalled-tab" });
+  await page;
+  assert.equal(offline.pageSource("stalled-tab"), "cache_after_timeout");
+  assert.equal(await bodyOf(page), "<p>A</p>");
+  assert.equal(await bodyOf(offline.respond(subresource(`${SCOPE}radio-catalog.json`))), '{"a":1}');
+});
+
 test("a server that cannot answer just now falls back to the cache", async () => {
   const { site, offline } = setup();
   await offline.sync();
