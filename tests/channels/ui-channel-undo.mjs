@@ -15,7 +15,7 @@ import {
   selectRadioBySearch,
   tableNames,
 } from "../support/ui-interactions.mjs";
-import { withRadioSessions } from "../support/fake-runtime-api.mjs";
+import { fakeRowCheck, withRadioSessions } from "../support/fake-runtime-api.mjs";
 
 const HEADERS = ["Location", "Name", "Frequency"];
 const ROWS = [
@@ -24,7 +24,7 @@ const ROWS = [
   { Location: "4", Name: "Delta", Frequency: "147.000000" },
 ];
 
-async function boot() {
+async function boot({ rowCheck = fakeRowCheck() } = {}) {
   const { document, window } = installIndexPage();
   const { createUiController } = await import("../../web/js/ui.ts");
   const ui = createUiController();
@@ -42,12 +42,13 @@ async function boot() {
     }),
     getRadioSettings: async () => ({ supported: false, available: false, requiresImage: false, message: "", groups: [] }),
     parseCsv: async () => ({ headers: HEADERS, rows: ROWS.map((row) => ({ ...row })), errors: [] }),
+    normalizeAndValidateRows: rowCheck.normalizeAndValidateRows,
   }));
   await ui.init(true);
   selectRadioBySearch(document, "Acme One");
   await flushMicrotasks();
   await importSampleCsv(document);
-  return { document, window };
+  return { document, window, rowCheck };
 }
 
 async function press(document, window, key, { shift = false, target = document.body } = {}) {
@@ -172,4 +173,71 @@ test("merging an import is undone like an edit", async () => {
   assert.equal(channelRows(document).length, 6);
   await press(document, window, "z");
   assert.deepEqual(tableNames(document), ["Alpha", "Bravo", "Delta"]);
+});
+
+test("undo and redo before a pending edit settles keeps it pending and normalizes it", async () => {
+  const rowCheck = fakeRowCheck({
+    held: true,
+    verdict: (column, value) => ({ value: column === "Name" ? value.slice(0, 5) : value, accepted: true }),
+  });
+  const { document, window } = await boot({ rowCheck });
+
+  await typeName(document, 1, "LONGNAME");
+  assert.deepEqual(tableNames(document), ["Alpha", "LONGNAME", "Delta"]);
+  assert.equal(channelRows(document)[1].children[1].classList.contains("is-pending"), true);
+
+  // Undo and redo before the runtime answers: the redone row stays pending
+  // and is normalized once the check resolves.
+  await press(document, window, "z");
+  assert.deepEqual(tableNames(document), ["Alpha", "Bravo", "Delta"]);
+
+  await press(document, window, "y");
+  assert.deepEqual(tableNames(document), ["Alpha", "LONGNAME", "Delta"]);
+  assert.equal(channelRows(document)[1].children[1].classList.contains("is-pending"), true);
+
+  rowCheck.release();
+  await flushMicrotasks();
+  assert.deepEqual(tableNames(document), ["Alpha", "LONGN", "Delta"]);
+  assert.equal(channelRows(document)[1].children[1].classList.contains("is-pending"), false);
+});
+
+test("an undo snapshot taken while an earlier edit is in flight settles to the normalized value", async () => {
+  const rowCheck = fakeRowCheck({
+    held: true,
+    verdict: (column, value) => ({ value: column === "Name" ? value.slice(0, 5) : value, accepted: true }),
+  });
+  const { document, window } = await boot({ rowCheck });
+
+  // Edit row 1 and leave its check pending while editing channel 4.
+  await typeName(document, 1, "LONGNAME");
+  await typeName(document, 2, "Echo");
+
+  // Both checks settle: channel 1 is now normalized to LONGN.
+  rowCheck.release();
+  await flushMicrotasks();
+  assert.deepEqual(tableNames(document), ["Alpha", "LONGN", "Echo"]);
+
+  // Undoing channel 4 must keep channel 1 at LONGN, never back to LONGNAME.
+  await press(document, window, "z");
+  assert.deepEqual(tableNames(document), ["Alpha", "LONGN", "Delta"]);
+  assert.equal(channelRows(document)[1].children[1].classList.contains("is-pending"), false);
+});
+
+test("a redo snapshot settles when the in-flight edit answers before redo", async () => {
+  const rowCheck = fakeRowCheck({
+    held: true,
+    verdict: (column, value) => ({ value: column === "Name" ? value.slice(0, 5) : value, accepted: true }),
+  });
+  const { document, window } = await boot({ rowCheck });
+
+  await typeName(document, 1, "LONGNAME");
+  await press(document, window, "z");
+  assert.deepEqual(tableNames(document), ["Alpha", "Bravo", "Delta"]);
+
+  rowCheck.release();
+  await flushMicrotasks();
+
+  await press(document, window, "y");
+  assert.deepEqual(tableNames(document), ["Alpha", "LONGN", "Delta"]);
+  assert.equal(channelRows(document)[1].children[1].classList.contains("is-pending"), false);
 });
