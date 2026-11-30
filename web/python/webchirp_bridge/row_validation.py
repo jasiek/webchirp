@@ -42,7 +42,7 @@ from webchirp_bridge.row_normalization import CellOutcome, _rejected, normalize_
 from webchirp_bridge.session import resolve_optional_session
 
 if TYPE_CHECKING:
-    from typing import Any, Literal, Optional, Sequence
+    from typing import AbstractSet, Any, Literal, Optional, Sequence
     from webchirp_bridge.channel_rows import Row, Rows
     from webchirp_bridge.session import RadioSession
 
@@ -414,6 +414,27 @@ def _row_location(row: Row) -> Optional[int]:
         return None
 
 
+def _memory_to_overwrite(
+    radio: chirp_common.Radio, number: int, unreadable: AbstractSet[int]
+) -> chirp_common.Memory:
+    """The memory a row for ``number`` is compared with and written over.
+
+    What ``_read_memory`` reads, except for a memory that would not decode
+    when the image was read (``unreadable``, the session's
+    ``unreadable_channels``) and still does not: there is nothing current to
+    compare with, so a row supplied for it stands in for the slot as for an
+    empty one. Desktop CHIRP keeps an empty Memory behind a row it could not
+    load (``_refresh_memory``, ``chirp/chirp/wxui/memedit.py:1534-1544``),
+    which is what an edit there starts from. Any other failure is raised.
+    """
+    try:
+        return _read_memory(radio, number)
+    except Exception:
+        if number not in unreadable:
+            raise
+        return chirp_common.Memory(number=number, empty=True)
+
+
 def _memory_slot_key(row: Row, location: int) -> int:
     """The memory slot a row writes to, which no two rows may share.
 
@@ -431,6 +452,7 @@ def _row_findings(
     level_map: dict[str, Any],
     bounds: Optional[tuple[int, int]],
     row: Row,
+    unreadable: AbstractSet[int] = frozenset(),
 ) -> tuple[list[CellFinding], list[CellFinding]]:
     """Everything one row's own values say about it, as (column, message) errors and warnings.
 
@@ -441,6 +463,8 @@ def _row_findings(
     and an in-bounds Location -- the change classification, the driver's
     ``validate_memory``, the immutable-field policy and the extras. What needs
     the whole grid (one Location used twice) stays with the upload.
+    ``unreadable`` are the memories that would not decode when the image was
+    read, which a row replaces (``_memory_to_overwrite``).
     """
     errors: list[CellFinding] = []
     warnings: list[CellFinding] = []
@@ -474,7 +498,7 @@ def _row_findings(
     if radio is None or location is None or not in_bounds:
         return errors, warnings
     try:
-        existing = _read_memory(radio, location)
+        existing = _memory_to_overwrite(radio, location, unreadable)
         action, mem, row_warnings, row_errors = _prepare_row_change(
             radio, row, existing, mem
         )
@@ -580,6 +604,7 @@ def validate_rows_for_upload(rows: Rows, session_id: str = "") -> dict[str, Any]
     """
     session = resolve_optional_session(session_id)
     radio, level_map, bounds = _readable_radio_context(session)
+    unreadable = session.unreadable_channels if session else frozenset()
     seen_slots: dict[int, int] = {}
     issues: list[ValidationIssue] = []
     warnings: list[ValidationIssue] = []
@@ -598,7 +623,7 @@ def validate_rows_for_upload(rows: Rows, session_id: str = "") -> dict[str, Any]
                 )
             else:
                 seen_slots[slot] = row_index
-        row_errors, row_warnings = _row_findings(radio, level_map, bounds, row)
+        row_errors, row_warnings = _row_findings(radio, level_map, bounds, row, unreadable)
         issues.extend(_issue(row_index, column, message) for column, message in row_errors)
         warnings.extend(
             _issue(row_index, column, message) for column, message in row_warnings
@@ -677,6 +702,7 @@ def normalize_and_validate_rows(
     columns = _cached_column_metadata(session)["columns"]
     undeletable = frozenset((columns.get("Location") or {}).get("undeletable") or ())
     radio, level_map, bounds = _edit_check_context(session)
+    unreadable = session.unreadable_channels if session else frozenset()
     # Built on the first edit that asks for it: reading a driver's features
     # can build a radio instance, and almost no check needs them.
     power_levels: Optional[list[chirp_common.PowerLevel]] = None
@@ -701,7 +727,7 @@ def normalize_and_validate_rows(
             outcome = _refuse_undeletable_erase(outcome, column, row, undeletable)
             row[column] = outcome.value
             cells.append({"column": column, **outcome.as_json()})
-        errors, warnings = _row_findings(radio, level_map, bounds, row)
+        errors, warnings = _row_findings(radio, level_map, bounds, row, unreadable)
         results.append(
             {
                 "cells": cells,
