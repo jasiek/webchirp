@@ -266,12 +266,23 @@ export function createRepeaterQuery(ctx: UiContext) {
     log.logDebug(`${activeSource.actionLabel.toUpperCase()} CITY ${city.name} ${city.latitude.toFixed(6)},${city.longitude.toFixed(6)}`);
   }
 
-  function buildFields(source: RepeaterSource, loadedOptions: Record<string, FieldOption[]> | null): void {
+  // Release what the form's fields hold beyond their nodes: the bot check's
+  // widget, which would otherwise go on renewing its challenge from a hidden
+  // form, and the map's pending redraw and resize observer. Run when the
+  // modal closes and before every rebuild (switching directory rebuilds an
+  // open form without closing it), so a field's dispose() may see a second
+  // call. A closed form's fields stay in place until that rebuild, as the
+  // shell still reads their values meanwhile.
+  function disposeFields(): void {
     unsubscribeGate?.();
     unsubscribeGate = null;
     for (const instance of fieldInstances) {
       instance.dispose?.();
     }
+  }
+
+  function buildFields(source: RepeaterSource, loadedOptions: Record<string, FieldOption[]> | null): void {
+    disposeFields();
     dom.repeaterQueryGridEl.innerHTML = "";
     fieldInstances = [];
     positionField = null;
@@ -582,6 +593,7 @@ export function createRepeaterQuery(ctx: UiContext) {
         clearTimeout(previewTimer);
         previewTimer = 0;
       }
+      disposeFields();
     }
   }
 
@@ -763,7 +775,7 @@ export function createRepeaterQuery(ctx: UiContext) {
         setModalOpen(false);
       } catch (error) {
         // Whatever a cancelled query fails with afterwards -- its own aborted
-        // request, a Turnstile wait the next form's rebuild closed, a network
+        // request, a Turnstile wait the close itself ended, a network
         // error it would have hit anyway -- lands on a modal the user already
         // closed on it. It is no defect for Sentry and no failed lookup for
         // the metric, so it goes to the debug panel alone.
