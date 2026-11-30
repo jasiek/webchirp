@@ -61,6 +61,7 @@ async function bootUi(t, rowCheckOptions = {}) {
   const { createUiController } = await import("../../web/js/ui.ts");
   const preflights = [];
   const writes = [];
+  const csvExports = [];
   const rowCheck = fakeRowCheck({
     findings: (row) => findingsFor([row]),
     ...rowCheckOptions,
@@ -88,6 +89,12 @@ async function bootUi(t, rowCheckOptions = {}) {
       writes.push(payload);
       return { settings: [] };
     },
+    // CSV export, which hands the runtime the grid's rows to render. Copied,
+    // because the grid goes on writing to the row objects it passed.
+    normalizeRows: async ({ rows }) => {
+      csvExports.push(JSON.parse(JSON.stringify(rows)));
+      return "Location,Name,Frequency\n";
+    },
     serialConnect: async () => ({ connected: true, transport: "webserial", message: "ok" }),
     serialDisconnect: async () => ({ connected: false, message: "bye" }),
   }));
@@ -111,7 +118,7 @@ async function bootUi(t, rowCheckOptions = {}) {
   await flushMicrotasks();
   await importSampleCsv(document);
   await dispatch(pageElement("serialConnectToggleEl"), "click");
-  return { document, preflights, writes, rowCheck };
+  return { document, preflights, writes, csvExports, rowCheck };
 }
 
 function cell(document, rowIdx, column) {
@@ -208,6 +215,31 @@ for (const write of WRITES) {
     assert.deepEqual(writes[0].rows, preflights[0].rows);
   });
 }
+
+// Issue #366: CSV export runs no preflight, but the runtime still renders the
+// grid's rows, so it has the same wait to make: a cell still pending holds the
+// text as typed, which normalize_rows may refuse or write out unnormalized.
+test("a cell still pending when the CSV export starts is exported as the runtime stored it", async (t) => {
+  const { document, csvExports, rowCheck } = await bootUi(t, {
+    held: true,
+    verdict: (column, value) => (column === "Frequency" && value === "146.55"
+      ? { value: "146.550000", accepted: true }
+      : { value, accepted: true }),
+  });
+  commit(document, 0, "Frequency", "146.55");
+  await flushMicrotasks();
+  assert.equal(cell(document, 0, "Frequency").classList.contains("is-pending"), true);
+
+  const click = dispatch(pageElement("exportCsvEl"), "click");
+  await flushMicrotasks();
+  assert.equal(csvExports.length, 0, "the export waits for the pending cell's answer");
+
+  rowCheck.release();
+  await click;
+  assert.equal(csvExports.length, 1);
+  assert.deepEqual(frequencies(csvExports[0]), ["146.550000", "146.940000"]);
+  assert.match(document.querySelector("#debug-output").value, /STATUS Exported Acme_One_\d{8}\.csv/);
+});
 
 // The preflight waits for pending cells before it resolves the session's id.
 // A radio selected during that wait has closed the session, so the export is
