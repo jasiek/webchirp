@@ -193,9 +193,9 @@ json.dumps({
     assert.match(result.csvText, /0\.000000/);
   });
 
-  // A driver whose valid_tuning_steps, valid_tones, valid_cross_modes or
-  // valid_dtcs_codes is empty gives those columns no default, so a new row
-  // leaves them blank (issue #343).
+  // A driver whose valid_tuning_steps, valid_tones, valid_cross_modes,
+  // valid_dtcs_codes or valid_dtcs_pols is empty gives those columns no
+  // default, so a new row leaves them blank (issue #343).
   await t.test("blank tone, DTCS, cross mode and step cells export as Memory defaults", async () => {
     const rows = makeChannelRows().map((row) => ({
       ...row,
@@ -203,6 +203,7 @@ json.dumps({
       cToneFreq: "",
       DtcsCode: "",
       RxDtcsCode: "",
+      DtcsPolarity: "",
       CrossMode: "",
       TStep: "",
     }));

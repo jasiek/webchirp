@@ -379,7 +379,8 @@ def _apply_row_dv_fields(mem: chirp_common.DVMemory, vals: Sequence[Any]) -> Non
 
 
 # Columns CHIRP's CSV parser cannot take blank (float(""), parse_cross_mode(""),
-# or a None DTCS code that Memory.to_csv() then cannot format). The grid leaves
+# a DTCS polarity outside its valid list, or a None DTCS code that
+# Memory.to_csv() then cannot format). The grid leaves
 # them blank when the driver's matching valid_* list is empty, so they get the
 # value a blank Memory() carries, as _memory_from_row_values() keeps it.
 _BLANK_MEMORY_DEFAULT_COLUMNS = (
@@ -387,6 +388,7 @@ _BLANK_MEMORY_DEFAULT_COLUMNS = (
     "cToneFreq",
     "DtcsCode",
     "RxDtcsCode",
+    "DtcsPolarity",
     "CrossMode",
     "TStep",
 )
