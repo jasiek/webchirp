@@ -151,6 +151,7 @@ export class WebUsbTransport {
   _lossNotifier: DisconnectNotifier;
   _stopUsbWatch: (() => void) | null;
   _claimedInterface: number | null;
+  _readController: ReadableStreamDefaultController<Uint8Array> | null;
 
   // usb is the event source WebUSB reports device loss on. It defaults to
   // navigator.usb, read when the port opens rather than here, so a port can be
@@ -167,6 +168,9 @@ export class WebUsbTransport {
     // The interface _claimInterface() holds, so _releaseDevice() gives back
     // exactly that and nothing it never claimed.
     this._claimedInterface = null;
+    // The controller of the readable a chip driver's open() built, so close()
+    // can end it (_endPendingRead()).
+    this._readController = null;
   }
 
   // Every WebUSB-backed port reports as "webusb", which is also the transport
@@ -250,6 +254,23 @@ export class WebUsbTransport {
     } catch (error) {
       await this._releaseDevice();
       throw nameUsbChipSetupFailure(error);
+    }
+  }
+
+  // End the readable a chip driver's open() built, so a read pending on it
+  // resolves done. Called by close() before its first await: closing the
+  // device aborts the transfer the stream's pull is awaiting, and a pull that
+  // returns without enqueuing, closing or erroring leaves every pending read
+  // unsettled for good. Queued chunks are still delivered first. A stream the
+  // reader already cancelled, or one that errored, refuses the close, and is
+  // ended either way.
+  _endPendingRead() {
+    const controller = this._readController;
+    this._readController = null;
+    try {
+      controller?.close();
+    } catch {
+      // Already closed or errored.
     }
   }
 

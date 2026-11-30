@@ -22,6 +22,7 @@ import {
 } from "../support/fake-usb.mjs";
 import { withNavigator } from "../support/globals.mjs";
 import {
+  expectCloseEndsPendingRead,
   expectFullPipeline,
   expectOnePacketPerTransfer,
   expectStallRecovery,
@@ -374,6 +375,13 @@ test("Pl2303SerialPort read path recovers when clearHalt cancels the queue", asy
     endpointNumber: 3,
     payload: [0x50, 0xbb, 0xff],
   });
+});
+
+test("Pl2303SerialPort.close() ends a read still pending on its readable", async () => {
+  // Closing the device aborts the transfer the pull is awaiting, and a pull
+  // that returns without enqueuing, closing or erroring leaves the read
+  // pending for ever: close() closes the stream itself.
+  await expectCloseEndsPendingRead({ Port: Pl2303SerialPort, fake: makeFakeDevice({ descriptor: HX_DESCRIPTOR }) });
 });
 
 test("Pl2303SerialPort asks for exactly one packet per bulk IN transfer", async () => {

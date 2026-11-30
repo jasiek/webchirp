@@ -454,6 +454,9 @@ export class Pl2303SerialPort extends WebUsbTransport implements SerialTransport
       }
     };
     this.readable = new ReadableStream({
+      start: (controller) => {
+        this._readController = controller;
+      },
       // pull must not resolve until it has enqueued data (a pull that
       // resolves without enqueuing is never re-invoked — the deadlock we hit
       // in the FTDI driver). PL2303 bulk IN carries raw payload with no
@@ -475,6 +478,11 @@ export class Pl2303SerialPort extends WebUsbTransport implements SerialTransport
               return;
             }
             const result = await transfer;
+            if (isClosed()) {
+              // close() has ended the stream; whatever this transfer brought,
+              // a stall included, must not reach the closing device.
+              return;
+            }
             if (result.status === "stall") {
               // Retire the pre-stall queue before clearing the halt. clearHalt()
               // cancels every transfer outstanding on the interface, and Chromium
@@ -528,6 +536,7 @@ export class Pl2303SerialPort extends WebUsbTransport implements SerialTransport
   async close() {
     this._unwatchDisconnect();
     this._closed = true;
+    this._endPendingRead();
     await this._releaseDevice();
     // A closed port has no streams, as on Web Serial.
     this.readable = null;
