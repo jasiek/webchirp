@@ -1,7 +1,7 @@
 import { requireRuntimeApi } from "./state.ts";
 import { makeModelLabel } from "./format.ts";
 import { radioEventParams, trackEvent } from "./analytics.ts";
-import { DEFAULT_DRIVER_SET, QUANSHENG_UNOFFICIAL_DRIVER_SET } from "../python-sources.ts";
+import { DEFAULT_DRIVER_SET, QUANSHENG_UNOFFICIAL_DRIVER_SET, driverSetFromSearch } from "../python-sources.ts";
 import type { UiContext } from "../types/ui-context.js";
 import type { CatalogRadio, LoadedImage } from "../runtime-rpc.ts";
 import type { RadioMetadata } from "./channel-values.ts";
@@ -526,10 +526,10 @@ export function createRadioCatalog(ctx: UiContext) {
   }
 
   function bindEvents() {
-    // Keep switching links available even if catalog loading fails. Missing or
-    // empty parameters select CHIRP; any other set offers a return to the root.
-    const driverSet = new URLSearchParams(window.location?.search || "").get("drivers")
-      || DEFAULT_DRIVER_SET;
+    // Keep switching links available even if catalog loading fails. Read the
+    // set the way the runtime does, so a missing, empty or unknown parameter
+    // names CHIRP here too; the unofficial set offers a return to the root.
+    const driverSet = driverSetFromSearch(window.location?.search);
     dom.useQuanshengDriversEl.hidden = driverSet === QUANSHENG_UNOFFICIAL_DRIVER_SET;
     dom.useChirpDriversEl.hidden = driverSet === DEFAULT_DRIVER_SET;
     // Non-CHIRP driver sets carry the stronger hardware-risk warning.
