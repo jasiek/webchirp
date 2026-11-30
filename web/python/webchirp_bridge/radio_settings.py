@@ -414,25 +414,32 @@ def _apply_serialized_settings(
             # An uninitialized value is one CHIRP could not load: the driver
             # built it from image content its own validation rejects, and
             # `RadioSettingGroup.__init__` logged and swallowed the error
-            # (`settings.py:80-90`), leaving `_current` at None. It serializes
-            # as null, and replaying null reaches `len(None)` inside
-            # set_value(). Desktop CHIRP strips these before applying
-            # (`chirp/chirp/wxui/settingsedit.py:177-190`); skipping them is
-            # the same rule.
-            if not bool(getattr(target, "initialized", True)):
-                continue
-            # Past that guard the live value exists, so a null in the payload
-            # is not CHIRP declining to load it -- it is a payload that lost a
-            # value the radio has. Skipping would silently keep the old one
-            # and report the upload as clean, so say so instead. Measured
-            # across every upstream image that carries settings, a serialized
-            # null and an uninitialized target always coincide, so this
-            # reports a malformed payload rather than a driver quirk.
+            # (`settings.py:493-504`), leaving `_current` at None. It
+            # serializes as null, and the panel sends null back until the
+            # user fills it in. Replaying that null would reach `len(None)`
+            # inside set_value(), so it is skipped, and the setting stays
+            # out of the write (`_prune_dead_settings`), as desktop CHIRP
+            # leaves it out (`chirp/chirp/wxui/settingsedit.py:186-200`).
+            # A value the user did enter is applied like any other edit,
+            # which initializes it: desktop CHIRP's editor shows the field
+            # blank and passes over it while it stays blank
+            # (`wxui/common.py:821`), and its change handler sets whatever is
+            # typed there (`settingsedit.py:156`).
+            initialized = bool(getattr(target, "initialized", True))
             next_value = value_payload.get("current")
             if next_value is None:
+                if not initialized:
+                    continue
+                # The live value exists, so a null is not CHIRP declining to
+                # load it -- it is a payload that lost a value the radio has.
+                # Skipping would silently keep the old one and report the
+                # upload as clean, so say so instead. Measured across every
+                # upstream image that carries settings, a serialized null and
+                # an uninitialized target always coincide, so this reports a
+                # malformed payload rather than a driver quirk.
                 issues.append(_setting_issue(path, value_index, "Setting has no value to write."))
                 continue
-            if _serialized_value_matches(target, next_value):
+            if initialized and _serialized_value_matches(target, next_value):
                 continue
             try:
                 target.set_value(next_value)
