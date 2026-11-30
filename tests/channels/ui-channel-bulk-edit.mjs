@@ -762,3 +762,62 @@ test("a bulk edit of extras makes a cell check in flight for those rows stale", 
   await flushMicrotasks();
   assert.equal(rows()[0].Name, "ZULU");
 });
+
+// Issue #371: the bulk editor's check sends a row's pending cell edits ahead
+// of its own, so the runtime's answer carries their verdicts too. A pending
+// value the radio refuses is that cell's business -- its own check will mark
+// it -- and must not be read as the bulk edit refusing its value, on the same
+// column or on a column that was never ticked.
+async function bulkEditBehindPendingFrequency(pendingFrequency, column, value) {
+  const booted = await boot({ heldRowChecks: true });
+  const { document, rowCheck } = booted;
+  const editor = channelRows(document)[0].children[HEADERS.indexOf("Frequency")].children[0];
+  editor.value = pendingFrequency;
+  editor.dispatchEvent(domEvent({ type: "focusout" }));
+  await flushMicrotasks();
+  assert.equal(rowCheck.waiting, 1, "the cell's own check is still in flight");
+
+  await openBulkEditor(document, [0, 1]);
+  setField(columnField(document, column), value);
+  const applying = applyModal(document);
+  await flushMicrotasks();
+  assert.equal(rowCheck.waiting, 2, "the bulk editor's check is in flight behind it");
+  assert.deepEqual(
+    rowCheck.calls[1].rows[0].edits.map((edit) => edit.column),
+    ["Frequency", column],
+    "the pending edit rides ahead of the bulk edit",
+  );
+  rowCheck.release(1);
+  await applying;
+  return booted;
+}
+
+test("a refused pending cell edit does not block a bulk edit of the same column", async () => {
+  const { document, rowCheck, rows } = await bulkEditBehindPendingFrequency("999", "Frequency", "146.000000");
+
+  assert.equal(modalIsOpen(document), false, "the bulk edit was applied");
+  assert.doesNotMatch(document.querySelector("#channel-bulk-edit-grid").textContent, /does not accept/);
+  assert.deepEqual(rows().map((row) => row.Frequency), ["146.000000", "146.000000", "145.700000"]);
+
+  // The cell's own answer is for a row the bulk edit has since rewritten.
+  rowCheck.release();
+  await flushMicrotasks();
+  assert.equal(rows()[0].Frequency, "146.000000");
+});
+
+test("a refused pending cell edit does not block a bulk edit of another column", async () => {
+  const { document, rows } = await bulkEditBehindPendingFrequency("999", "Mode", "NFM");
+
+  assert.equal(modalIsOpen(document), false, "the bulk edit was applied");
+  assert.equal(columnField(document, "Frequency").apply.checked, false, "Frequency was never ticked");
+  assert.doesNotMatch(document.querySelector("#channel-bulk-edit-grid").textContent, /does not accept/);
+  assert.deepEqual(rows().map((row) => row.Mode), ["NFM", "NFM", "FM"]);
+});
+
+test("a bulk value the radio refuses is still refused behind an accepted pending edit", async () => {
+  const { document, rows } = await bulkEditBehindPendingFrequency("146.100000", "Frequency", "200.000000");
+
+  assert.equal(modalIsOpen(document), true);
+  assert.match(document.querySelector("#channel-bulk-edit-grid").textContent, /does not accept this Frequency/);
+  assert.equal(rows()[1].Frequency, "145.600000", "nothing was written");
+});
