@@ -354,31 +354,38 @@ def _row_extra_findings(
     existing: chirp_common.Memory,
     mem: chirp_common.Memory,
     action: RowChangeAction,
-) -> tuple[list[str], list[str]]:
+) -> tuple[list[str], list[str], list[str]]:
     """What a row's driver extras would do to the memory they land on.
 
-    Two things nothing else in the preflight looks at. A stored value the
-    driver refuses -- an option this slot does not offer, a number outside its
-    range -- is a silent loss at write time: the rest of the channel is written
-    and that one setting keeps the destination's value. And the driver's
-    ``validate_memory`` on the channel as it will be written, extras included,
-    for a driver with an extras-dependent rule (``hf90`` on scan/selcall,
-    ``ft450d`` on mode/filter, ``ar8200``). Nothing else gives it that: a row
-    whose grid columns match the memory exactly is classified "skip", which
-    returns before ``validate_memory`` is ever called, and a changed row is
-    validated in ``_prepare_and_validate_memory`` as the row builds it, with
-    no extras at all (issue #356). So a changed row that carries a sidecar is
-    validated again with the extras the write will leave on it: the slot's
-    own, with the sidecar applied. A row without one is left to the driver's
-    defaults (``_apply_row_extras_to_memory``), so it has no extras to judge.
-    The caller drops what the pass without extras already reported.
+    Returned as (refused, errors, warnings), two things nothing else looks
+    at. ``refused`` are the stored values the driver refuses -- an option
+    this slot does not offer, a number outside its range -- which are a
+    silent loss at write time: the rest of the channel is written and that
+    one setting keeps the destination's value. ``errors`` and ``warnings``
+    are the driver's ``validate_memory`` on the channel as it will be
+    written, extras included, for a driver with an extras-dependent rule
+    (``hf90`` on scan/selcall, ``ft450d`` on mode/filter, ``ar8200``).
+    Nothing else gives it that: a row whose grid columns match the memory
+    exactly is classified "skip", which returns before ``validate_memory`` is
+    ever called, and a changed row is validated in
+    ``_prepare_and_validate_memory`` as the row builds it, with no extras at
+    all (issue #356). So a changed row that carries a sidecar is validated
+    again with the extras the write will leave on it: the slot's own, with
+    the sidecar applied. A row without one is left to the driver's defaults
+    (``_apply_row_extras_to_memory``), so it has no extras to judge. The
+    caller drops what the pass without extras already reported.
 
-    Applying the sidecar to ``existing`` is safe here in a way it would not be
-    in the write path: the preflight builds a throwaway radio and re-reads each
-    memory, so the mutated setting objects are discarded with it.
+    The upload preflight reports all three; the write path
+    (``_apply_rows_to_radio_instance``) refuses a "set" row on ``errors``,
+    as it does on the errors of the pass without extras. Applying the
+    sidecar to ``existing`` is safe in both: the preflight builds a throwaway
+    radio and re-reads each memory, so the mutated setting objects are
+    discarded with it, and the write path writes a "set" row's slot from
+    ``mem`` and re-reads it before replaying the sidecar
+    (``_apply_row_extras``), so ``existing`` is never written.
     """
     if action == "erase":
-        return [], []
+        return [], [], []
     target = _extras_target(radio, row, existing, mem, action)
     changed, rejected = _apply_row_extras_to_memory(target, row)
     stored = row.get(ROW_EXTRA_KEY)
@@ -388,15 +395,17 @@ def _row_extra_findings(
     elif action == "skip" and changed:
         judged = existing
     else:
-        return list(rejected), []
+        return list(rejected), [], []
     try:
         messages = radio.validate_memory(chirp_common.FrozenMemory(judged))
     except Exception as exc:
-        return [*rejected, str(exc)], []
+        return list(rejected), [str(exc)], []
     warnings, errors = chirp_common.split_validation_msgs(messages)
-    return [*rejected, *(str(error) for error in errors)], [
-        str(warning) for warning in warnings
-    ]
+    return (
+        list(rejected),
+        [str(error) for error in errors],
+        [str(warning) for warning in warnings],
+    )
 
 
 def _validation_column(message: ValidationMessage) -> str:
@@ -516,12 +525,14 @@ def _row_findings(
         # skipped, which an extras-only edit always is. A changed row is
         # validated twice, with and without its extras, so what the driver
         # says either way is reported once, against its column.
-        extra_errors, extra_warnings = _row_extra_findings(
+        refused, extra_errors, extra_warnings = _row_extra_findings(
             radio, row, existing, mem, action
         )
         known = {str(message) for message in (*row_errors, *row_warnings)}
         errors.extend(
-            (EXTRA_COLUMN, message) for message in extra_errors if message not in known
+            (EXTRA_COLUMN, message)
+            for message in (*refused, *extra_errors)
+            if message not in known
         )
         warnings.extend(
             (EXTRA_COLUMN, message) for message in extra_warnings if message not in known
