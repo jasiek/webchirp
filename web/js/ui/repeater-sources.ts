@@ -219,25 +219,33 @@ export const POSITION_REQUIRED_MESSAGE =
   "Set a location first: use the \u{1F6F0}\u{FE0F} button or type a latitude and longitude.";
 export const COUNTRY_OR_POSITION_REQUIRED_MESSAGE =
   "Choose a country or set a location: an unfiltered search downloads the whole directory.";
+export const RANGE_OR_COUNTRY_REQUIRED_MESSAGE =
+  "Set a range or choose a country: a location without a range downloads the whole directory.";
 
 // The first filter requirement the form has not met, as the sentence to show
 // for it, or "" when the query can run. Each requirement names the keys that
 // satisfy it together -- any one of them holding a value is enough -- because
 // the rule is not "fill in this field" but "narrow the search somehow".
-//
-// Any value counts, since every key this is used with is either a non-empty
-// string or a parsed position object; a filter whose unset state were the
-// number 0 would need its own test.
 export function unmetRequirement(
   source: Pick<RepeaterSource, "requires"> | null | undefined,
   values: Partial<QueryValues> | null | undefined,
 ): string {
   for (const requirement of source?.requires || []) {
-    if (!requirement.keys.some((key) => Boolean(values?.[key]))) {
+    if (!requirement.keys.some((key) => holdsFilter(values?.[key]))) {
       return requirement.message;
     }
   }
   return "";
+}
+
+// Whether a form value narrows the search. A string or a parsed position does
+// when it is there at all. The one number filter is a distance, which a blank
+// box reads as NaN and which bounds nothing unless it is positive.
+function holdsFilter(value: unknown): boolean {
+  if (typeof value === "number") {
+    return Number.isFinite(value) && value > 0;
+  }
+  return Boolean(value);
 }
 
 /** Deployment settings the directories are built from. */
@@ -666,6 +674,20 @@ export function createRepeaterAdapters(
     // Previews asked for and not yet answered, by the same key as the cache.
     const previewFlights = new Map<string, RemotePreviewFlight>();
 
+    // These directories filter upstream and accept a country on its own, so
+    // a query with no position is a whole-country search rather than an
+    // unfilled form -- which is what the located dimension on repeater_import
+    // below measures. A query with neither is not a search at all: measured
+    // live, RepeaterBook answers one with its entire directory, 18.4 MB
+    // (see FINDINGS.md). Either filter clears the first requirement. A
+    // position bounds nothing without its range, though -- only the range
+    // does (FINDINGS.md again) -- so with no country the range is required
+    // too, or clearing the Range box is the unfiltered query by another route.
+    const requires: QueryRequirement[] = [
+      { keys: ["country", "position"], message: COUNTRY_OR_POSITION_REQUIRED_MESSAGE },
+      { keys: ["country", "radius"], message: RANGE_OR_COUNTRY_REQUIRED_MESSAGE },
+    ];
+
     // The preview, fetched or on its way, that already holds everything Query
     // API would get for these values: the same filters and position, over at
     // least the radius. The map shows a preview before the button is pressed,
@@ -726,16 +748,7 @@ export function createRepeaterAdapters(
       // Proxy-dependent sources have null endpoints when the configured base
       // is blank. IRTS always receives its default api.webchirp.org endpoints.
       available: Boolean(apiUrl && metaUrl),
-      // These directories filter upstream and accept a country on its own, so
-      // a query with no position is a whole-country search rather than an
-      // unfilled form -- which is what the located dimension on repeater_import
-      // below measures. A query with neither is not a search at all: measured
-      // live, RepeaterBook answers one with its entire directory, 18.4 MB
-      // (see FINDINGS.md). Either filter clears the gate.
-      requires: [{
-        keys: ["country", "position"],
-        message: COUNTRY_OR_POSITION_REQUIRED_MESSAGE,
-      }],
+      requires,
       importCoverage: (values) => {
         const covering = coveringPreview(values);
         return !covering ? "request" : "cached" in covering ? "cached" : "pending";
@@ -799,11 +812,12 @@ export function createRepeaterAdapters(
         // The query the Query API button runs: exactly the radius asked for.
         const country = String(values.country || "").trim().toLowerCase();
         // The backstop behind the modal's gate, and the one that matters most:
-        // a query with neither filter is answered in full, so reaching the
+        // a query no filter bounds is answered in full, so reaching the
         // network here costs the user an 18 MB download and a codeplug with
         // every repeater on the continent in it.
-        if (!country && !values.position) {
-          throw new RepeaterInputError(COUNTRY_OR_POSITION_REQUIRED_MESSAGE);
+        const unmet = unmetRequirement({ requires }, values);
+        if (unmet) {
+          throw new RepeaterInputError(unmet);
         }
         const url = buildQueryUrl(values, values.radius);
         log.setStatus(`Querying ${label}...`);
