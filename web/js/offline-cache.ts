@@ -8,9 +8,9 @@
 //
 //   1. A page (a navigation) and the few files that keep their name across
 //      deploys (index.html, the radio catalogs, version.json...) come from the
-//      network when it answers within NETWORK_TIMEOUT_MS, so an online visit
-//      always sees the latest deploy; otherwise -- or when the host answers
-//      with an outage status such as 503 -- from the cached build.
+//      network when its whole answer arrives within NETWORK_TIMEOUT_MS, so an
+//      online visit always sees the latest deploy; otherwise -- or when the
+//      host answers with an outage status such as 503 -- from the cached build.
 //   2. Everything else is immutable by name -- content-hashed bundles and
 //      Python, the pin-named CHIRP archive, version-pinned CDN files -- so a
 //      cached copy is served without asking the network at all. A pinned CDN
@@ -38,9 +38,10 @@ const CACHE_VERSION = "v1";
 const BUILD_CACHE_PREFIX = `${OFFLINE_CACHE_PREFIX}${CACHE_VERSION}-build-`;
 const STATE_CACHE_NAME = `${OFFLINE_CACHE_PREFIX}${CACHE_VERSION}-state`;
 
-// How long a page or renamable file waits on the network before the cached
-// copy is served instead, when there is one. A dead network fails fast on its
-// own; this is for the one that accepts a connection and then says nothing.
+// How long a page or renamable file waits on the network -- for its whole
+// body, not just the headers -- before the cached copy is served instead, when
+// there is one. A dead network fails fast on its own; this is for the one that
+// accepts a connection, or sends the headers, and then says nothing.
 export const NETWORK_TIMEOUT_MS = 4000;
 
 // How long a file being cached may go without a byte arriving -- the
@@ -528,8 +529,9 @@ export function createOfflineCache(env: OfflineEnv): OfflineCache {
     return syncing;
   }
 
-  // The network's answer within the timeout, or the cached copy under key
-  // when the network fails, times out or reports an outage (isServerOutageStatus);
+  // The network's answer, body and all, within the timeout, or the cached copy
+  // under key when the network fails, times out -- before the headers or
+  // partway through the body -- or reports an outage (isServerOutageStatus);
   // with no cached copy, the network's answer however long it takes. Which
   // one answered goes to record. An outage at the host therefore does not stop
   // a cached app from launching, while any other status -- a 404 for a file a
@@ -549,8 +551,20 @@ export function createOfflineCache(env: OfflineEnv): OfflineCache {
       record("network");
       return network;
     }
+    // fetch() resolves at the headers, so the deadline also covers the body,
+    // read from a clone: a server that sends headers and then stalls must not
+    // hand the page a body that never ends while a complete copy sits here.
+    // These are the root pages and the fixed-name data files, all small, so
+    // reading one whole first costs little. An outage status is answered from
+    // the cache whatever its body, so that body is not waited for.
+    const delivered = network.then(async (answer) => {
+      if (!isServerOutageStatus(answer.status)) {
+        await answer.clone().arrayBuffer();
+      }
+      return answer;
+    });
     try {
-      const response = await withTimeout(network, timeoutMs);
+      const response = await withTimeout(delivered, timeoutMs);
       if (!isServerOutageStatus(response.status)) {
         record("network");
         return response;
