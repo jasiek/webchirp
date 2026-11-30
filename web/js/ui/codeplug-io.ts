@@ -254,6 +254,10 @@ export function createCodeplugIo(ctx: UiContext) {
   // Ask Python runtime to normalize current rows and export as CSV file.
   async function exportCsv() {
     log.setStatus("Normalizing rows with CHIRP Python...");
+    // A cell still pending holds the text as typed, which the runtime has not
+    // stored yet and may refuse: export the grid as it stands once every cell
+    // has its answer, as the upload preflight does.
+    await ctx.table.rowChecksSettled();
     const csvText = await requireRuntimeApi(state).normalizeRows({
       rows: state.currentRows,
       // Empty when no radio is selected: the rows are then rendered as CHIRP's
