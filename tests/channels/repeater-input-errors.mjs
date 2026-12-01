@@ -131,3 +131,31 @@ test("a located country-filtered query with no range is an input error", async (
   );
   assert.deepEqual(calls, [], "the query never reached the network");
 });
+
+test("a country of nothing but spaces is no filter", async (t) => {
+  // The query URL trims the country and leaves out one that is then empty, so
+  // the check that guards it must not count it either: the modal's select
+  // never holds such a value, but runQuery has callers other than the modal.
+  const repeaterbook = sourceNamed("repeaterbook");
+  const position = { latitude: 52.2297, longitude: 21.0122 };
+  assert.match(unmetRequirement(repeaterbook, { country: " ", position: null }), /Choose a country/);
+  assert.match(unmetRequirement(repeaterbook, { country: " ", position, radius: Number.NaN }), /Set a range/);
+
+  const calls = [];
+  const previous = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    calls.push(String(url));
+    return { ok: true, status: 200, text: async () => "<rxf><perspective>repeater</perspective></rxf>" };
+  };
+  t.after(() => {
+    globalThis.fetch = previous;
+  });
+  await assert.rejects(
+    () => repeaterbook.runQuery(
+      { country: " ", position: null, radius: 30, bands: [], modes: [], only: true },
+      new AbortController().signal,
+    ),
+    (error) => error instanceof RepeaterInputError && /Choose a country/.test(error.message),
+  );
+  assert.deepEqual(calls, [], "the query never reached the network");
+});
