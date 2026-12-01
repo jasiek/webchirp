@@ -381,6 +381,55 @@ test("a changed channel the driver refuses with its extras attached is not writt
   }
 });
 
+// A channel created, pasted or imported over an occupied slot gets a sidecar
+// of only the extras the user changed in the editor (save() in
+// web/js/ui/channel-extra.ts): the rest are the driver's to set when the
+// channel is written, and ft450d zeroes the record first. Judged against the
+// previous occupant's extras instead, the USB channel replacing an FM one was
+// told its FM filter width was not a USB one -- a warning, or under a driver
+// that makes the rule an error, a channel refused that writes cleanly.
+test("a channel replacing another is judged on the extras the write leaves it", async (t) => {
+  const harness = await sharedHarness();
+  await ensureModule(harness, "ft450d");
+  const loaded = await harness.loadCodeplugBinary(await readImage("Yaesu_FT-450D.img"));
+  t.after(() => harness.rpc("close_session", { session_id: loaded.sessionId }));
+  const index = loaded.rows.findIndex(
+    (row) => row.Mode === "FM" && typeof row.__extra?.ipo === "boolean",
+  );
+  assert.ok(index >= 0, "the FT-450D image should hold an FM channel with its extras");
+  const previous = loaded.rows[index];
+  const rows = loaded.rows.map((row, rowIndex) => (rowIndex === index
+    ? {
+      ...row,
+      Name: "NEWCH",
+      Frequency: "14.200000",
+      Duplex: "",
+      Offset: "0.000000",
+      Tone: "",
+      Mode: "USB",
+      __extra: { ipo: !previous.__extra.ipo },
+    }
+    : row));
+
+  const result = await harness.runPythonJson(EXPORT_WITH_STRICT_FILTER, {
+    _rows_json: JSON.stringify(rows),
+    _sid: loaded.sessionId,
+  });
+  assert.deepEqual(result.strictIssues, []);
+  assert.equal(result.strictExport, null, JSON.stringify(result.strictExport));
+
+  // What was judged is what the slot holds: a USB width, and the one extra
+  // the row carried.
+  const written = await harness.runPythonJson(`
+import base64, json
+_exported = export_image_base64(_sid, json.loads(_rows_json), [])
+_radio = _radio_from_image_bytes(resolve_session(_sid).image_cls, base64.b64decode(_exported["imageBase64"]))
+json.dumps(_row_extras_from_memory(_radio.get_memory(int(_location))))
+`, { _rows_json: JSON.stringify(rows), _sid: loaded.sessionId, _location: previous.Location });
+  assert.ok(["1.8 kHz", "2.4 kHz", "3.0 kHz"].includes(written.bpfilter), JSON.stringify(written));
+  assert.equal(written.ipo, !previous.__extra.ipo);
+});
+
 // Most drivers that hang extras off a channel (uv5r, h777, btech, anytone...)
 // return from get_memory before building Memory.extra when the slot is empty
 // in the image. A channel the user adds to an empty slot, or any channel on a
