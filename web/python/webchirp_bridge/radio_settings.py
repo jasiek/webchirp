@@ -447,6 +447,13 @@ def _apply_serialized_settings(
                 issues.append(_setting_issue(path, value_index, exc))
                 rejected[id(target)] = next_value
                 continue
+            if not initialized:
+                # set_value() marks a value changed only when it already held
+                # one (`settings.py:82-89`), so a value filled in after it
+                # failed to load still reads as unchanged, and a driver that
+                # writes only changed settings (`ft4.py` set_settings) would
+                # drop the user's entry. Desktop CHIRP drops it the same way.
+                target._has_changed = True
             if path not in changed:
                 changed.append(path)
 
