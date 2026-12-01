@@ -405,6 +405,7 @@ def _apply_serialized_settings(
             continue
 
         payload_values = payload.get("values") or []
+        edited: list[int] = []
         for value_index, value_payload in enumerate(payload_values):
             if not _setting_value_is_mutable(actual_child, value_index):
                 continue
@@ -454,8 +455,50 @@ def _apply_serialized_settings(
                 # writes only changed settings (`ft4.py` set_settings) would
                 # drop the user's entry. Desktop CHIRP drops it the same way.
                 target._has_changed = True
+            edited.append(value_index)
             if path not in changed:
                 changed.append(path)
+        if edited and not _settings_child_is_writable(actual_child):
+            _report_unwritable_edit(actual_child, path, edited, issues)
+
+
+def _report_unwritable_edit(
+    setting: chirp_settings.RadioSetting,
+    path: list[str],
+    edited: Sequence[int],
+    issues: list[dict[str, Any]],
+) -> None:
+    """Say why an edit to a setting the write would drop is not saved.
+
+    A setting holding several values is written whole or not at all
+    (`_settings_child_is_writable`), so an edit beside a value CHIRP could not
+    load would be pruned from the write while the panel kept showing it. The
+    blank values the user can fill in are the ones to point at; when none of
+    them is editable, the edit itself cannot be saved.
+    """
+    blanks = [
+        index
+        for index in range(len(setting))
+        if not bool(getattr(_setting_value_at(setting, index), "initialized", True))
+    ]
+    fillable = [index for index in blanks if _setting_value_is_mutable(setting, index)]
+    if fillable:
+        for index in fillable:
+            issues.append(
+                _setting_issue(
+                    path, index, "Fill in this value too: the setting is saved only as a whole."
+                )
+            )
+        return
+    for index in edited:
+        issues.append(
+            _setting_issue(
+                path,
+                index,
+                "This setting cannot be saved: one of its values could not be read "
+                "and cannot be changed.",
+            )
+        )
 
 
 def _settings_child_is_writable(setting: chirp_settings.RadioSettingGroup) -> bool:

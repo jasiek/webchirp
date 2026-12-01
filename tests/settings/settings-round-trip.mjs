@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { loadImageFor, readCatalog, sharedHarness } from "../support/chirp.mjs";
+import {
+  ensureModule,
+  loadImageFor,
+  readCatalog,
+  readImage,
+  sharedHarness,
+} from "../support/chirp.mjs";
 
 // Reading a radio's settings and writing them straight back used to fail for 9
 // of the 231 upstream test images that carry a settings tree. Four distinct
@@ -484,6 +490,91 @@ json.dumps({"bareChanged": _bare.changed(), "loaded": _loaded, "before": _before
   assert.equal(result.after.trimEnd(), "AB1CD", "the CW ID should hold the edit in the image");
   assert.equal(result.reply.initialized, true);
   assert.equal(result.reply.current.trimEnd(), "AB1CD");
+});
+
+// A setting holding several values is written whole or not at all, so an edit
+// beside a value CHIRP could not load used to pass the check and then vanish
+// from the write. The KG-UV6's mode password is six digits; two planted out of
+// the driver's 0-9 range load blank and editable. The image carries no CHIRP
+// metadata, so the driver is named rather than resolved from the catalog.
+const MULTI_VALUE_IMAGE = "Wouxun_KG-UV6.img";
+const MULTI_VALUE_RADIO = { module: "wouxun", className: "KGUV6DRadio" };
+
+test("an edit beside a value CHIRP could not load asks for the rest instead of vanishing", async () => {
+  const { harness } = await context();
+  const match = MULTI_VALUE_RADIO;
+  await ensureModule(harness, match.module);
+  const raw = await readImage(MULTI_VALUE_IMAGE);
+
+  async function fillIn(fill) {
+    return harness.runPythonJson(
+      `
+_r = _import_radio_class(_m, _c)(memmap.MemoryMapBytes(bytes(
+    chirp_common.CloneModeRadio._strip_metadata(base64.b64decode(_b))[0])))
+_pwd = _r._memobj.settings.mode_password
+_pwd[4] = 12
+_pwd[5] = 13
+def _find(_nodes):
+    for _n in _nodes:
+        if _n["kind"] == "group":
+            _hit = _find(_n["children"])
+            if _hit:
+                return _hit
+        elif _n["id"] == "mode_password":
+            return _n
+    return None
+_payload = _serialize_radio_settings(_r.get_settings())
+_values = _find(_payload)["values"]
+_loaded = [_v["initialized"] for _v in _values]
+for _i, _x in json.loads(_fill).items():
+    _values[int(_i)]["current"] = _x
+def _outcome(_res):
+    return {"valid": _res["valid"],
+            "issues": sorted(_i["valueIndex"] for _i in _res["issues"]
+                             if _i["path"][-1] == "mode_password"),
+            "others": [_i for _i in _res["issues"] if _i["path"][-1] != "mode_password"]}
+_check = _outcome(_validate_and_apply_radio_settings(
+    _r, json.loads(json.dumps(_payload)), apply_changes=False))
+_write = _outcome(_validate_and_apply_radio_settings(_r, _payload, apply_changes=True))
+json.dumps({"loaded": _loaded, "check": _check, "write": _write,
+            "after": [int(_x) for _x in _pwd]})
+      `,
+      {
+        _m: match.module,
+        _c: match.className,
+        _b: Buffer.from(raw).toString("base64"),
+        _fill: JSON.stringify(fill),
+      },
+    );
+  }
+
+  const cases = [
+    { fill: { 4: 7 }, blamed: [5], why: "one blank digit filled in, one left" },
+    { fill: { 0: 1 }, blamed: [4, 5], why: "a loaded digit edited beside two blanks" },
+  ];
+  for (const { fill, blamed, why } of cases) {
+    const result = await fillIn(fill);
+    assert.deepEqual(result.loaded, [true, true, true, true, false, false]);
+    for (const [step, outcome] of [
+      ["check", result.check],
+      ["write", result.write],
+    ]) {
+      assert.deepEqual(outcome.others, [], `${why}: ${step}`);
+      assert.equal(outcome.valid, false, `${why}: the ${step} should refuse the edit`);
+      assert.deepEqual(outcome.issues, blamed, `${why}: the ${step} should point at`);
+    }
+    assert.deepEqual(result.after, [0, 0, 0, 0, 12, 13], `${why}: nothing should be written`);
+  }
+
+  const whole = await fillIn({ 4: 7, 5: 8 });
+  assert.equal(whole.check.valid, true, JSON.stringify(whole.check));
+  assert.equal(whole.write.valid, true, JSON.stringify(whole.write));
+  assert.deepEqual(whole.after, [0, 0, 0, 0, 7, 8], "every digit filled in should be written");
+
+  const untouched = await fillIn({});
+  assert.equal(untouched.check.valid, true, "blank values nobody edited stay out quietly");
+  assert.equal(untouched.write.valid, true);
+  assert.deepEqual(untouched.after, [0, 0, 0, 0, 12, 13]);
 });
 
 // A RadioSetting holding several values carries mutability on each value, not
