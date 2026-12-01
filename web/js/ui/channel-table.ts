@@ -1053,10 +1053,14 @@ export function createChannelTable(ctx: UiContext) {
         cellNotes.delete(invalidCellKey(rowIdx, column));
       }
     }
-    for (const cell of result.cells) {
-      if (cell.note) {
-        cellNotes.set(invalidCellKey(rowIdx, cell.column), cell.note);
-        log.logDebug(`ROW CHECK channel=${channel} column=${cell.column}: ${cell.note}`);
+    // A column edited twice in one request -- a pending edit the bulk editor
+    // overwrites (editRequestFor) -- has two verdicts. As with its value, the
+    // last is the one on what the cell now holds.
+    const notes = new Map(result.cells.map((cell) => [cell.column, cell.note]));
+    for (const [column, note] of notes) {
+      if (note) {
+        cellNotes.set(invalidCellKey(rowIdx, column), note);
+        log.logDebug(`ROW CHECK channel=${channel} column=${column}: ${note}`);
       }
     }
     for (const warning of result.warnings) {

@@ -129,13 +129,16 @@ const IMAGE_ROWS = [
 ];
 
 // The runtime's answer for this driver's Frequency column: a frequency outside
-// its bands keeps the previous value and is refused. The rule is the
-// runtime's own (tests/channels/row-normalization.mjs); this gives its answer.
+// its bands keeps the previous value and is refused, with the note the cell
+// shows on hover. The rule is the runtime's own
+// (tests/channels/row-normalization.mjs); this gives its answer.
+const FREQUENCY_REFUSAL = "Outside the radio's bands; kept the previous value";
+
 function frequencyVerdict(column, value, previous) {
   if (column === "Frequency") {
     const hz = Math.round(Number.parseFloat(value) * 1_000_000);
     if (!COLUMNS.Frequency.bands.some(([lo, hi]) => hz >= lo && hz < hi)) {
-      return { value: String(previous ?? ""), accepted: false };
+      return { value: String(previous ?? ""), accepted: false, note: FREQUENCY_REFUSAL };
     }
   }
   return { value, accepted: true };
@@ -763,6 +766,11 @@ test("a bulk edit of extras makes a cell check in flight for those rows stale", 
   assert.equal(rows()[0].Name, "ZULU");
 });
 
+// The grid cell showing a row's Frequency, whose title is the note on it.
+function frequencyCell(document, rowIdx) {
+  return channelRows(document)[rowIdx].children[HEADERS.indexOf("Frequency")];
+}
+
 // Issue #371: the bulk editor's check sends a row's pending cell edits ahead
 // of its own, so the runtime's answer carries their verdicts too. A pending
 // value the radio refuses is that cell's business -- its own check will mark
@@ -771,7 +779,7 @@ test("a bulk edit of extras makes a cell check in flight for those rows stale", 
 async function bulkEditBehindPendingFrequency(pendingFrequency, column, value) {
   const booted = await boot({ heldRowChecks: true });
   const { document, rowCheck } = booted;
-  const editor = channelRows(document)[0].children[HEADERS.indexOf("Frequency")].children[0];
+  const editor = frequencyCell(document, 0).children[0];
   editor.value = pendingFrequency;
   editor.dispatchEvent(domEvent({ type: "focusout" }));
   await flushMicrotasks();
@@ -798,6 +806,8 @@ test("a refused pending cell edit does not block a bulk edit of the same column"
   assert.equal(modalIsOpen(document), false, "the bulk edit was applied");
   assert.doesNotMatch(document.querySelector("#channel-bulk-edit-grid").textContent, /does not accept/);
   assert.deepEqual(rows().map((row) => row.Frequency), ["146.000000", "146.000000", "145.700000"]);
+  // The refusal was of the value the bulk edit replaced, not of the one shown.
+  assert.equal(frequencyCell(document, 0).title, "");
 
   // The cell's own answer is for a row the bulk edit has since rewritten.
   rowCheck.release();
@@ -812,6 +822,9 @@ test("a refused pending cell edit does not block a bulk edit of another column",
   assert.equal(columnField(document, "Frequency").apply.checked, false, "Frequency was never ticked");
   assert.doesNotMatch(document.querySelector("#channel-bulk-edit-grid").textContent, /does not accept/);
   assert.deepEqual(rows().map((row) => row.Mode), ["NFM", "NFM", "FM"]);
+  // The pending edit's refusal is still that cell's, and shows on it.
+  assert.equal(rows()[0].Frequency, "145.500000");
+  assert.equal(frequencyCell(document, 0).title, FREQUENCY_REFUSAL);
 });
 
 test("a bulk value the radio refuses is still refused behind an accepted pending edit", async () => {
