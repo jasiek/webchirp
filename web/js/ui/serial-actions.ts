@@ -158,6 +158,10 @@ export function createSerialActions(ctx: UiContext) {
   // It is held instead and applied once the result has been.
   let connecting = false;
   let lossDuringConnect: { deviceName?: string; reason?: string } | null = null;
+  // A disconnect in flight. Like a connect, it holds every serial control
+  // until it answers; both are read by updateSerialActionState(), so a
+  // repaint meanwhile (a radio picked, a setting changed) keeps them held.
+  let disconnecting = false;
 
   // Hand over the loss held during a connect, if any, and forget it. A
   // function rather than a read in place: handlePortLost() sets it while the
@@ -175,12 +179,6 @@ export function createSerialActions(ctx: UiContext) {
     transportController = controller || null;
     capability = controller?.capability || capability;
     updateSerialActionState();
-  }
-
-  function setSerialButtonsBusy(busy: boolean): void {
-    dom.serialConnectToggleEl.disabled = busy;
-    dom.webusbConnectToggleEl.disabled = busy;
-    dom.webbluetoothConnectToggleEl.disabled = busy;
   }
 
   // Mark a transfer as started or finished and repaint the serial controls,
@@ -205,7 +203,9 @@ export function createSerialActions(ctx: UiContext) {
   async function connectSerial(preferredTransport: string): Promise<void> {
     // A transfer still running after a port loss holds the toggles: a connect
     // would only wait behind it in the runtime queue, saying "Connecting...".
-    if (connected || cloneRunning) {
+    // So does a connect or disconnect already in flight: a second connect
+    // would open another chooser, and its end would release the first early.
+    if (connected || connecting || disconnecting || cloneRunning) {
       return;
     }
     if (!cloneSupported) {
@@ -213,9 +213,9 @@ export function createSerialActions(ctx: UiContext) {
       log.logSerial(CLONE_UNSUPPORTED_MESSAGE);
       return;
     }
-    setSerialButtonsBusy(true);
     connecting = true;
     lossDuringConnect = null;
+    updateSerialActionState();
     // The port the chooser picked, read before the open consumes it: a failed
     // open is exactly when the metric needs to say which cable. null until the
     // chooser has answered, so a dismissed chooser reports no cable.
@@ -317,18 +317,19 @@ export function createSerialActions(ctx: UiContext) {
     } finally {
       connecting = false;
       lossDuringConnect = null;
-      setSerialButtonsBusy(false);
       refreshSerialConnectToggleLabel();
       updateSerialActionState();
     }
   }
 
   async function disconnectSerial() {
-    // Disconnect would only wait behind a running transfer, not stop it.
-    if (cloneRunning) {
+    // Disconnect would only wait behind a running transfer, not stop it; a
+    // connect or disconnect already in flight is answered by its own result.
+    if (cloneRunning || connecting || disconnecting) {
       return;
     }
-    setSerialButtonsBusy(true);
+    disconnecting = true;
+    updateSerialActionState();
     try {
       log.setStatus("Disconnecting serial...");
       const result = await requireRuntimeApi(state).serialDisconnect();
@@ -342,7 +343,7 @@ export function createSerialActions(ctx: UiContext) {
       log.reportActionError("Serial disconnect", error);
       log.logSerial(`ERROR ${errorSummary(error)}`);
     } finally {
-      setSerialButtonsBusy(false);
+      disconnecting = false;
       refreshSerialConnectToggleLabel();
       updateSerialActionState();
     }
@@ -479,7 +480,9 @@ export function createSerialActions(ctx: UiContext) {
     // A running transfer outranks every other reason: it is why nothing here
     // answers right now, and it clears by itself.
     const blockedTitle = (cloneRunning ? CLONE_RUNNING_TITLE : "") || selectionBlockedTitle;
-    const togglesAllowed = actionsAllowed && !cloneRunning;
+    // A connect or disconnect in flight holds the controls too, until its
+    // result says whether there is a port.
+    const togglesAllowed = actionsAllowed && !cloneRunning && !connecting && !disconnecting;
 
     setLiveRadioSupportWarningVisible(liveRadioUnsupported);
 
@@ -758,9 +761,10 @@ export function createSerialActions(ctx: UiContext) {
   }
 
   async function downloadFromRadio() {
-    // The button is disabled while a transfer runs; this covers a press that
-    // reaches the handler anyway, and is neither reported nor queued.
-    if (cloneRunning) {
+    // The button is disabled while a transfer, a connect or a disconnect runs;
+    // this covers a press that reaches the handler anyway, and is neither
+    // reported nor queued behind it.
+    if (cloneRunning || connecting || disconnecting) {
       return;
     }
     if (!state.selectedRadio) {
@@ -853,8 +857,9 @@ export function createSerialActions(ctx: UiContext) {
   }
 
   async function uploadToRadio() {
-    // As in downloadFromRadio(): one transfer at a time.
-    if (cloneRunning) {
+    // As in downloadFromRadio(): one transfer at a time, and none behind a
+    // connect or disconnect.
+    if (cloneRunning || connecting || disconnecting) {
       return;
     }
     if (!state.selectedRadio) {

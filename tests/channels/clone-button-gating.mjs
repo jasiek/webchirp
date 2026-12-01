@@ -507,7 +507,14 @@ const CLONE_SETTINGS = [{
 // (settings summary, radio session, debug log) it does in the app. runtime
 // overrides the stubbed runtime methods; returns the controller and the three
 // serial controls a user presses.
-async function bootConnectedUi(runtime = {}, controller = { capability: { supported: true, native: true }, async choosePort() {} }) {
+async function bootConnectedUi(runtime = {}, controller = undefined) {
+  const booted = await bootUi(runtime, controller);
+  await dispatch(booted.controls.connect, "click");
+  return booted;
+}
+
+// bootConnectedUi() short of the connect, for a test that holds it in flight.
+async function bootUi(runtime = {}, controller = { capability: { supported: true, native: true }, async choosePort() {} }) {
   const { document } = installIndexPage();
   const { createUiController } = await import("../../web/js/ui.ts");
   const ui = createUiController();
@@ -534,7 +541,6 @@ async function bootConnectedUi(runtime = {}, controller = { capability: { suppor
     download: pageElement("radioDownloadEl"),
     upload: pageElement("radioUploadEl"),
   };
-  await dispatch(controls.connect, "click");
   return { ui, document, controls };
 }
 
@@ -616,6 +622,116 @@ test("a running transfer holds the radio search until it ends", async () => {
   selectRadioBySearch(document, "Acme Other");
   await flushMicrotasks();
   assert.equal(readout.textContent, "Acme Other");
+});
+
+// Issue #368: a connect or disconnect held the controls by disabling them
+// directly, and any repaint while it ran -- a radio picked, a setting changed
+// -- handed them back: a second Connect started an overlapping connect, and
+// Download and Upload came back against a port being closed.
+
+// Runtime stubs that record each download or upload reaching the runtime.
+function recordedTransfers(calls) {
+  return {
+    downloadSelectedRadio: async () => {
+      calls.push("download");
+      return { headers: CLONE_HEADERS, rows: [], settings: CLONE_SETTINGS };
+    },
+    uploadSelectedRadio: async () => {
+      calls.push("upload");
+      return { settings: CLONE_SETTINGS };
+    },
+  };
+}
+
+// Presses Download, then Upload, while a connect or disconnect is in flight.
+// Both are disabled, which jsdom does not enforce on a dispatched click, so
+// this is the press that reaches its handler anyway: it must start nothing
+// that would wait behind the port change. One at a time, so a transfer the
+// first started cannot be what refuses the second.
+async function assertNoTransferQueued(controls, calls, expected) {
+  for (const control of [controls.download, controls.upload]) {
+    await dispatch(control, "click");
+    await flushMicrotasks();
+    assert.deepEqual(calls, expected, `#${control.id} must start no transfer`);
+  }
+}
+
+test("a radio picked while a connect is in flight keeps the connect controls held", async () => {
+  const opened = createDeferred();
+  const calls = [];
+  const { document, controls } = await bootUi({
+    listRadios: async () => ({ radios: [...CLONE_CATALOG, OTHER_RADIO] }),
+    serialConnect: () => {
+      calls.push("connect");
+      return opened.promise;
+    },
+    ...recordedTransfers(calls),
+  }, {
+    capability: { supported: true, native: true, webusb: true },
+    async choosePort() {
+      calls.push("choose");
+    },
+  });
+  const webusb = pageElement("webusbConnectToggleEl");
+
+  const clicked = dispatch(controls.connect, "click");
+  await flushMicrotasks();
+  assert.deepEqual(calls, ["choose", "connect"]);
+  assert.equal(controls.connect.disabled, true);
+
+  selectRadioBySearch(document, "Acme Other");
+  await flushMicrotasks();
+  assert.equal(pageElement("radioSelectionNameEl").textContent, "Acme Other", "the pick itself went through");
+  assert.equal(controls.connect.disabled, true, "the repaint must not hand Connect back");
+  assert.equal(webusb.disabled, true);
+
+  await dispatch(controls.connect, "click");
+  await dispatch(webusb, "click");
+  await flushMicrotasks();
+  assert.deepEqual(calls, ["choose", "connect"], "no second chooser or connect overlaps the first");
+  await assertNoTransferQueued(controls, calls, ["choose", "connect"]);
+
+  opened.resolve({ connected: true, transport: "webserial", message: "ok" });
+  await clicked;
+  assert.equal(controls.connect.disabled, false);
+  assert.equal(controls.connect.textContent, "Disconnect");
+  assert.equal(controls.download.disabled, false);
+});
+
+test("a disconnect in flight holds every serial control through a repaint", async () => {
+  const closed = createDeferred();
+  const calls = [];
+  const { document, controls } = await bootConnectedUi({
+    listRadios: async () => ({ radios: [...CLONE_CATALOG, OTHER_RADIO] }),
+    serialDisconnect: () => {
+      calls.push("disconnect");
+      return closed.promise;
+    },
+    ...recordedTransfers(calls),
+  });
+  assert.equal(controls.download.disabled, false);
+
+  const clicked = dispatch(controls.connect, "click");
+  await flushMicrotasks();
+  assert.deepEqual(calls, ["disconnect"]);
+  selectRadioBySearch(document, "Acme Other");
+  await flushMicrotasks();
+  assert.equal(pageElement("radioSelectionNameEl").textContent, "Acme Other");
+  for (const control of Object.values(controls)) {
+    assert.equal(control.disabled, true, `#${control.id} must wait for the disconnect`);
+  }
+
+  await dispatch(controls.connect, "click");
+  await flushMicrotasks();
+  assert.deepEqual(calls, ["disconnect"], "the toggle, still reading Disconnect, starts no second one");
+  await assertNoTransferQueued(controls, calls, ["disconnect"]);
+
+  closed.resolve({ connected: false, message: "bye" });
+  await clicked;
+  assert.equal(controls.connect.disabled, false);
+  assert.equal(controls.connect.textContent, "Connect via WebSerial");
+  assert.equal(controls.download.disabled, true, "nothing to download from once the port is closed");
+  assert.equal(controls.upload.disabled, true);
 });
 
 // A one-group settings tree whose tab names where it came from, so a test can
