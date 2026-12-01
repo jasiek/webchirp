@@ -405,6 +405,7 @@ def _apply_serialized_settings(
             continue
 
         payload_values = payload.get("values") or []
+        edited: list[int] = []
         for value_index, value_payload in enumerate(payload_values):
             if not _setting_value_is_mutable(actual_child, value_index):
                 continue
@@ -414,25 +415,32 @@ def _apply_serialized_settings(
             # An uninitialized value is one CHIRP could not load: the driver
             # built it from image content its own validation rejects, and
             # `RadioSettingGroup.__init__` logged and swallowed the error
-            # (`settings.py:80-90`), leaving `_current` at None. It serializes
-            # as null, and replaying null reaches `len(None)` inside
-            # set_value(). Desktop CHIRP strips these before applying
-            # (`chirp/chirp/wxui/settingsedit.py:177-190`); skipping them is
-            # the same rule.
-            if not bool(getattr(target, "initialized", True)):
-                continue
-            # Past that guard the live value exists, so a null in the payload
-            # is not CHIRP declining to load it -- it is a payload that lost a
-            # value the radio has. Skipping would silently keep the old one
-            # and report the upload as clean, so say so instead. Measured
-            # across every upstream image that carries settings, a serialized
-            # null and an uninitialized target always coincide, so this
-            # reports a malformed payload rather than a driver quirk.
+            # (`settings.py:493-504`), leaving `_current` at None. It
+            # serializes as null, and the panel sends null back until the
+            # user fills it in. Replaying that null would reach `len(None)`
+            # inside set_value(), so it is skipped, and the setting stays
+            # out of the write (`_prune_dead_settings`), as desktop CHIRP
+            # leaves it out (`chirp/chirp/wxui/settingsedit.py:186-200`).
+            # A value the user did enter is applied like any other edit,
+            # which initializes it: desktop CHIRP's editor shows the field
+            # blank and passes over it while it stays blank
+            # (`wxui/common.py:821`), and its change handler sets whatever is
+            # typed there (`settingsedit.py:156`).
+            initialized = bool(getattr(target, "initialized", True))
             next_value = value_payload.get("current")
             if next_value is None:
+                if not initialized:
+                    continue
+                # The live value exists, so a null is not CHIRP declining to
+                # load it -- it is a payload that lost a value the radio has.
+                # Skipping would silently keep the old one and report the
+                # upload as clean, so say so instead. Measured across every
+                # upstream image that carries settings, a serialized null and
+                # an uninitialized target always coincide, so this reports a
+                # malformed payload rather than a driver quirk.
                 issues.append(_setting_issue(path, value_index, "Setting has no value to write."))
                 continue
-            if _serialized_value_matches(target, next_value):
+            if initialized and _serialized_value_matches(target, next_value):
                 continue
             try:
                 target.set_value(next_value)
@@ -440,8 +448,57 @@ def _apply_serialized_settings(
                 issues.append(_setting_issue(path, value_index, exc))
                 rejected[id(target)] = next_value
                 continue
+            if not initialized:
+                # set_value() marks a value changed only when it already held
+                # one (`settings.py:82-89`), so a value filled in after it
+                # failed to load still reads as unchanged, and a driver that
+                # writes only changed settings (`ft4.py` set_settings) would
+                # drop the user's entry. Desktop CHIRP drops it the same way.
+                target._has_changed = True
+            edited.append(value_index)
             if path not in changed:
                 changed.append(path)
+        if edited and not _settings_child_is_writable(actual_child):
+            _report_unwritable_edit(actual_child, path, edited, issues)
+
+
+def _report_unwritable_edit(
+    setting: chirp_settings.RadioSetting,
+    path: list[str],
+    edited: Sequence[int],
+    issues: list[dict[str, Any]],
+) -> None:
+    """Say why an edit to a setting the write would drop is not saved.
+
+    A setting holding several values is written whole or not at all
+    (`_settings_child_is_writable`), so an edit beside a value CHIRP could not
+    load would be pruned from the write while the panel kept showing it. The
+    blank values the user can fill in are the ones to point at; when none of
+    them is editable, the edit itself cannot be saved.
+    """
+    blanks = [
+        index
+        for index in range(len(setting))
+        if not bool(getattr(_setting_value_at(setting, index), "initialized", True))
+    ]
+    fillable = [index for index in blanks if _setting_value_is_mutable(setting, index)]
+    if fillable:
+        for index in fillable:
+            issues.append(
+                _setting_issue(
+                    path, index, "Fill in this value too: the setting is saved only as a whole."
+                )
+            )
+        return
+    for index in edited:
+        issues.append(
+            _setting_issue(
+                path,
+                index,
+                "This setting cannot be saved: one of its values could not be read "
+                "and cannot be changed.",
+            )
+        )
 
 
 def _settings_child_is_writable(setting: chirp_settings.RadioSettingGroup) -> bool:

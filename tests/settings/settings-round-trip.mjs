@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { loadImageFor, readCatalog, sharedHarness } from "../support/chirp.mjs";
+import {
+  ensureModule,
+  loadImageFor,
+  readCatalog,
+  readImage,
+  sharedHarness,
+} from "../support/chirp.mjs";
 
 // Reading a radio's settings and writing them straight back used to fail for 9
 // of the 231 upstream test images that carry a settings tree. Four distinct
@@ -366,6 +372,209 @@ test("a setting CHIRP could not load does not abort the write for every other on
     // change a radio setting the user never asked us to touch.
     assert.equal(result.after, result.before, `${field} was rewritten while being skipped`);
   }
+});
+
+// Issue #355: the panel lets the user fill in a value CHIRP could not load,
+// as desktop CHIRP's editor does (its change handler sets the value whether
+// or not it was initialized, wxui/settingsedit.py). The write skipped every
+// uninitialized value, the user's entry included, so the edit vanished from
+// the image and from the panel without a word.
+test("an edit to a setting CHIRP could not load is written", async () => {
+  const { harness, catalog } = await context();
+  const { match, raw } = await loadImageFor(harness, catalog, EDITABLE_IMAGE);
+
+  for (const { field, byte, why } of UNWRITABLE_BYTE_CASES) {
+    const result = await harness.runPythonJson(
+      `
+_r = _import_radio_class(_m, _c)(memmap.MemoryMapBytes(bytes(
+    chirp_common.CloneModeRadio._strip_metadata(base64.b64decode(_b))[0])))
+setattr(_r._memobj.settings, _f, _v)
+def _find(_nodes):
+    for _n in _nodes:
+        if _n["kind"] == "group":
+            _hit = _find(_n["children"])
+            if _hit:
+                return _hit
+        elif _n["id"] == _f:
+            return _n
+    return None
+_payload = _serialize_radio_settings(_r.get_settings())
+_value = _find(_payload)["values"][0]
+_loaded = {"initialized": _value["initialized"], "mutable": _value["mutable"]}
+# The second option of a list is stored as index 1; an integer as itself.
+_byte = 1 if _value["type"] == "enum" else 5
+_value["current"] = _value["options"][_byte] if _value["type"] == "enum" else _byte
+_res = _validate_and_apply_radio_settings(_r, _payload, apply_changes=True)
+_reply = _find(_res["settings"])["values"][0]
+json.dumps({"loaded": _loaded, "edit": _value["current"], "byte": _byte, "valid": _res["valid"],
+            "issues": _res["issues"], "reply": _reply,
+            "after": int(getattr(_r._memobj.settings, _f))})
+      `,
+      {
+        _m: match.module,
+        _c: match.className,
+        _b: Buffer.from(raw).toString("base64"),
+        _f: field,
+        _v: byte,
+      },
+    );
+
+    assert.deepEqual(
+      result.loaded,
+      { initialized: false, mutable: true },
+      `${field} (${why}) should read back uninitialized and editable`,
+    );
+    assert.equal(result.valid, true, `${field}: ${JSON.stringify(result.issues)}`);
+    assert.equal(result.after, result.byte, `${field} should hold the edit in the image`);
+    assert.equal(result.reply.initialized, true, `${field} should come back initialized`);
+    assert.equal(result.reply.current, result.edit, `${field} should come back as edited`);
+  }
+});
+
+// The FT-4 family's set_settings() writes only the settings whose changed() is
+// true (ft4.py), and CHIRP's set_value() marks a value changed only when it
+// already held one (settings.py), so a value that never loaded and is then
+// filled in stays unchanged as far as the driver can tell. This image's CW ID
+// holds bytes outside the driver's charset, so it loads blank.
+const CHANGED_ONLY_IMAGE = "Yaesu_FT-4VR.img";
+
+test("an edit to a setting CHIRP could not load is written by a driver that writes only changed settings", async () => {
+  const { harness, catalog } = await context();
+  const { match, raw } = await loadImageFor(harness, catalog, CHANGED_ONLY_IMAGE);
+
+  const result = await harness.runPythonJson(
+    `
+def _radio():
+    return _import_radio_class(_m, _c)(memmap.MemoryMapBytes(bytes(
+        chirp_common.CloneModeRadio._strip_metadata(base64.b64decode(_b))[0])))
+def _find(_nodes):
+    for _n in _nodes:
+        if _n["kind"] == "group":
+            _hit = _find(_n["children"])
+            if _hit:
+                return _hit
+        elif _n["id"] == _f:
+            return _n
+    return None
+def _stored(_r):
+    return "".join(chr(int(_x)) for _x in getattr(_r._memobj.settings, _f))
+# CHIRP alone: filling the value in leaves it unchanged in the driver's eyes.
+_bare = [_e for _e in _radio().get_settings().walk() if _e.get_name() == _f][0]
+_bare.value.set_value(_v)
+_r = _radio()
+_payload = _serialize_radio_settings(_r.get_settings())
+_value = _find(_payload)["values"][0]
+_loaded = {"initialized": _value["initialized"], "mutable": _value["mutable"]}
+_before = _stored(_r)
+_value["current"] = _v
+_res = _validate_and_apply_radio_settings(_r, _payload, apply_changes=True)
+json.dumps({"bareChanged": _bare.changed(), "loaded": _loaded, "before": _before,
+            "valid": _res["valid"], "issues": _res["issues"],
+            "reply": _find(_res["settings"])["values"][0], "after": _stored(_r)})
+    `,
+    {
+      _m: match.module,
+      _c: match.className,
+      _b: Buffer.from(raw).toString("base64"),
+      _f: "cw_id",
+      _v: "AB1CD",
+    },
+  );
+
+  assert.deepEqual(result.loaded, { initialized: false, mutable: true });
+  // Once CHIRP marks this value changed itself, the line in
+  // _apply_serialized_settings that does it is redundant: remove it.
+  assert.equal(result.bareChanged, false, "CHIRP now marks a filled-in value changed");
+  assert.equal(result.valid, true, JSON.stringify(result.issues));
+  assert.notEqual(result.before.trimEnd(), "AB1CD");
+  assert.equal(result.after.trimEnd(), "AB1CD", "the CW ID should hold the edit in the image");
+  assert.equal(result.reply.initialized, true);
+  assert.equal(result.reply.current.trimEnd(), "AB1CD");
+});
+
+// A setting holding several values is written whole or not at all, so an edit
+// beside a value CHIRP could not load used to pass the check and then vanish
+// from the write. The KG-UV6's mode password is six digits; two planted out of
+// the driver's 0-9 range load blank and editable. The image carries no CHIRP
+// metadata, so the driver is named rather than resolved from the catalog.
+const MULTI_VALUE_IMAGE = "Wouxun_KG-UV6.img";
+const MULTI_VALUE_RADIO = { module: "wouxun", className: "KGUV6DRadio" };
+
+test("an edit beside a value CHIRP could not load asks for the rest instead of vanishing", async () => {
+  const { harness } = await context();
+  const match = MULTI_VALUE_RADIO;
+  await ensureModule(harness, match.module);
+  const raw = await readImage(MULTI_VALUE_IMAGE);
+
+  async function fillIn(fill) {
+    return harness.runPythonJson(
+      `
+_r = _import_radio_class(_m, _c)(memmap.MemoryMapBytes(bytes(
+    chirp_common.CloneModeRadio._strip_metadata(base64.b64decode(_b))[0])))
+_pwd = _r._memobj.settings.mode_password
+_pwd[4] = 12
+_pwd[5] = 13
+def _find(_nodes):
+    for _n in _nodes:
+        if _n["kind"] == "group":
+            _hit = _find(_n["children"])
+            if _hit:
+                return _hit
+        elif _n["id"] == "mode_password":
+            return _n
+    return None
+_payload = _serialize_radio_settings(_r.get_settings())
+_values = _find(_payload)["values"]
+_loaded = [_v["initialized"] for _v in _values]
+for _i, _x in json.loads(_fill).items():
+    _values[int(_i)]["current"] = _x
+def _outcome(_res):
+    return {"valid": _res["valid"],
+            "issues": sorted(_i["valueIndex"] for _i in _res["issues"]
+                             if _i["path"][-1] == "mode_password"),
+            "others": [_i for _i in _res["issues"] if _i["path"][-1] != "mode_password"]}
+_check = _outcome(_validate_and_apply_radio_settings(
+    _r, json.loads(json.dumps(_payload)), apply_changes=False))
+_write = _outcome(_validate_and_apply_radio_settings(_r, _payload, apply_changes=True))
+json.dumps({"loaded": _loaded, "check": _check, "write": _write,
+            "after": [int(_x) for _x in _pwd]})
+      `,
+      {
+        _m: match.module,
+        _c: match.className,
+        _b: Buffer.from(raw).toString("base64"),
+        _fill: JSON.stringify(fill),
+      },
+    );
+  }
+
+  const cases = [
+    { fill: { 4: 7 }, blamed: [5], why: "one blank digit filled in, one left" },
+    { fill: { 0: 1 }, blamed: [4, 5], why: "a loaded digit edited beside two blanks" },
+  ];
+  for (const { fill, blamed, why } of cases) {
+    const result = await fillIn(fill);
+    assert.deepEqual(result.loaded, [true, true, true, true, false, false]);
+    for (const [step, outcome] of [
+      ["check", result.check],
+      ["write", result.write],
+    ]) {
+      assert.deepEqual(outcome.others, [], `${why}: ${step}`);
+      assert.equal(outcome.valid, false, `${why}: the ${step} should refuse the edit`);
+      assert.deepEqual(outcome.issues, blamed, `${why}: the ${step} should point at`);
+    }
+    assert.deepEqual(result.after, [0, 0, 0, 0, 12, 13], `${why}: nothing should be written`);
+  }
+
+  const whole = await fillIn({ 4: 7, 5: 8 });
+  assert.equal(whole.check.valid, true, JSON.stringify(whole.check));
+  assert.equal(whole.write.valid, true, JSON.stringify(whole.write));
+  assert.deepEqual(whole.after, [0, 0, 0, 0, 7, 8], "every digit filled in should be written");
+
+  const untouched = await fillIn({});
+  assert.equal(untouched.check.valid, true, "blank values nobody edited stay out quietly");
+  assert.equal(untouched.write.valid, true);
+  assert.deepEqual(untouched.after, [0, 0, 0, 0, 12, 13]);
 });
 
 // A RadioSetting holding several values carries mutability on each value, not
