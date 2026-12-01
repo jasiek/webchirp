@@ -48,16 +48,21 @@ test("a CSV listing one Location twice keeps both lines", async (t) => {
 
   // Issue #335: the CSV export went through the same driver, so the later
   // row replaced the earlier one there too and FIRST was dropped unreported.
+  // The grid's rows need not be in Location order, so they are fed reversed:
+  // Location 5 before 2, and SECOND before FIRST, which neither their names
+  // nor their frequencies would put first.
   for (const [label, sid] of [["no radio", ""], ["a radio", sessionId]]) {
-    await t.test(`the CSV export keeps both lines (${label})`, async () => {
+    await t.test(`the CSV export keeps both lines, in Location order and then row order (${label})`, async () => {
       const parsed = await harness.rpc("parse_csv", { csv_text: DUPLICATE_CSV, session_id: sid });
-      const csvText = await harness.rpc("normalize_rows", { rows: parsed.rows, session_id: sid });
+      const rows = parsed.rows.toReversed();
+      assert.deepEqual(rows.map((row) => row.Name), ["SECOND", "FIRST", "OTHER"]);
+      const csvText = await harness.rpc("normalize_rows", { rows, session_id: sid });
       assert.deepEqual(
         csvText.split("\r\n").slice(1).filter((line) => line).map((line) => line.split(",").slice(0, 2)),
-        [["2", "OTHER"], ["5", "FIRST"], ["5", "SECOND"]],
+        [["2", "OTHER"], ["5", "SECOND"], ["5", "FIRST"]],
       );
       const reparsed = await harness.rpc("parse_csv", { csv_text: csvText, session_id: sid });
-      assert.deepEqual(reparsed.rows.map((row) => row.Name), ["OTHER", "FIRST", "SECOND"]);
+      assert.deepEqual(reparsed.rows.map((row) => row.Name), ["OTHER", "SECOND", "FIRST"]);
       assert.deepEqual(reparsed.errors, []);
     });
   }
