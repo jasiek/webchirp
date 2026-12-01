@@ -189,19 +189,24 @@ try:
     _replaced = _attempt("146.520000")
     _blank = _attempt("")
     _uploaded = _attempt_upload()
+    # The Extra editor asks for the slot's settings before anything has been
+    # written there, so the slot still holds the bytes that would not decode.
+    _extra_sid = load_image_base64(_image_b64)["sessionId"]
+    _extra = get_channel_extra(_extra_sid, str(_target))
+    _extra["sessionUnreadable"] = resolve_session(_extra_sid).describe()["unreadableChannels"]
 finally:
     _cls.get_memory = _real_get_memory
     _cls.sync_out = _real_sync_out
     _clone._prepare_clone_session = _real_prepare
     _clone._new_serial_pipe = _real_pipe
 
-json.dumps({"target": _target, "replaced": _replaced, "blank": _blank, "uploaded": _uploaded})
+json.dumps({"target": _target, "replaced": _replaced, "blank": _blank, "uploaded": _uploaded, "extra": _extra})
 `;
 
 test("a row supplied for a memory that would not decode replaces it", async () => {
   const harness = await sharedHarness(FRESH_RUNTIME);
   const raw = await readImage(FIXTURE_IMAGE);
-  const { target, replaced, blank, uploaded } = await harness.runPythonJson(REPLACEMENT_PROBE, {
+  const { target, replaced, blank, uploaded, extra } = await harness.runPythonJson(REPLACEMENT_PROBE, {
     _image_b64: raw.toString("base64"),
   });
 
@@ -226,6 +231,15 @@ test("a row supplied for a memory that would not decode replaces it", async () =
 
   assert.deepEqual(uploaded.afterUnreadable, [], "the uploaded slot should decode");
   assert.deepEqual(uploaded.sessionUnreadable, [], "an upload should stop protecting it too");
+
+  // The replacement row's Extra settings open as the defaults a channel
+  // written there gets, as for an empty slot, rather than as a read failure.
+  assert.equal(extra.available, true, extra.message);
+  assert.ok(
+    extra.fields.some((field) => field.name === "bcl"),
+    JSON.stringify(extra.fields.map((field) => field.name)),
+  );
+  assert.deepEqual(extra.sessionUnreadable, [target], "reading extras writes nothing to the session");
 });
 
 test("a channel that failed to decode survives export even when the failure does not repeat", async () => {
