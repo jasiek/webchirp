@@ -103,12 +103,15 @@ test("serial_read_bytes(0) returns nothing at once and leaves the line alone", a
     logSerial() {},
     onProgress() {},
   }));
-  port.push([0x5a]);
-  await tick();
-
+  // On an idle line, a read of one byte would wait out the whole timeout.
   const started = performance.now();
   assert.deepEqual(await target.serial_read_bytes(0, 1000), []);
   assert.ok(performance.now() - started < 500, "a read of nothing must not wait out its timeout");
+
+  // With a byte waiting, a read of one byte would take it off the line.
+  port.push([0x5a]);
+  await tick();
+  assert.deepEqual(await target.serial_read_bytes(0, 1000), []);
   assert.deepEqual(await bridge.inWaiting(0), { available: 1 });
   assert.deepEqual(await target.serial_read_bytes(1, 50), [0x5a]);
 
