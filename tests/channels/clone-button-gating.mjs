@@ -628,6 +628,34 @@ test("a running transfer holds the radio search until it ends", async () => {
 // directly, and any repaint while it ran -- a radio picked, a setting changed
 // -- handed them back: a second Connect started an overlapping connect, and
 // Download and Upload came back against a port being closed.
+
+// Runtime stubs that record each download or upload reaching the runtime.
+function recordedTransfers(calls) {
+  return {
+    downloadSelectedRadio: async () => {
+      calls.push("download");
+      return { headers: CLONE_HEADERS, rows: [], settings: CLONE_SETTINGS };
+    },
+    uploadSelectedRadio: async () => {
+      calls.push("upload");
+      return { settings: CLONE_SETTINGS };
+    },
+  };
+}
+
+// Presses Download, then Upload, while a connect or disconnect is in flight.
+// Both are disabled, which jsdom does not enforce on a dispatched click, so
+// this is the press that reaches its handler anyway: it must start nothing
+// that would wait behind the port change. One at a time, so a transfer the
+// first started cannot be what refuses the second.
+async function assertNoTransferQueued(controls, calls, expected) {
+  for (const control of [controls.download, controls.upload]) {
+    await dispatch(control, "click");
+    await flushMicrotasks();
+    assert.deepEqual(calls, expected, `#${control.id} must start no transfer`);
+  }
+}
+
 test("a radio picked while a connect is in flight keeps the connect controls held", async () => {
   const opened = createDeferred();
   const calls = [];
@@ -637,6 +665,7 @@ test("a radio picked while a connect is in flight keeps the connect controls hel
       calls.push("connect");
       return opened.promise;
     },
+    ...recordedTransfers(calls),
   }, {
     capability: { supported: true, native: true, webusb: true },
     async choosePort() {
@@ -660,6 +689,7 @@ test("a radio picked while a connect is in flight keeps the connect controls hel
   await dispatch(webusb, "click");
   await flushMicrotasks();
   assert.deepEqual(calls, ["choose", "connect"], "no second chooser or connect overlaps the first");
+  await assertNoTransferQueued(controls, calls, ["choose", "connect"]);
 
   opened.resolve({ connected: true, transport: "webserial", message: "ok" });
   await clicked;
@@ -677,6 +707,7 @@ test("a disconnect in flight holds every serial control through a repaint", asyn
       calls.push("disconnect");
       return closed.promise;
     },
+    ...recordedTransfers(calls),
   });
   assert.equal(controls.download.disabled, false);
 
@@ -693,6 +724,7 @@ test("a disconnect in flight holds every serial control through a repaint", asyn
   await dispatch(controls.connect, "click");
   await flushMicrotasks();
   assert.deepEqual(calls, ["disconnect"], "the toggle, still reading Disconnect, starts no second one");
+  await assertNoTransferQueued(controls, calls, ["disconnect"]);
 
   closed.resolve({ connected: false, message: "bye" });
   await clicked;
