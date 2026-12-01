@@ -761,9 +761,10 @@ export function createSerialActions(ctx: UiContext) {
   }
 
   async function downloadFromRadio() {
-    // The button is disabled while a transfer runs; this covers a press that
-    // reaches the handler anyway, and is neither reported nor queued.
-    if (cloneRunning) {
+    // The button is disabled while a transfer, a connect or a disconnect runs;
+    // this covers a press that reaches the handler anyway, and is neither
+    // reported nor queued behind it.
+    if (cloneRunning || connecting || disconnecting) {
       return;
     }
     if (!state.selectedRadio) {
@@ -856,8 +857,9 @@ export function createSerialActions(ctx: UiContext) {
   }
 
   async function uploadToRadio() {
-    // As in downloadFromRadio(): one transfer at a time.
-    if (cloneRunning) {
+    // As in downloadFromRadio(): one transfer at a time, and none behind a
+    // connect or disconnect.
+    if (cloneRunning || connecting || disconnecting) {
       return;
     }
     if (!state.selectedRadio) {
