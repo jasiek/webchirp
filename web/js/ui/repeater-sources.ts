@@ -968,16 +968,18 @@ export function createRepeaterAdapters(
     }
 
     // Filtered entries as records, with the query's mode selection. An entry
-    // filterRsgbRecords() let through always has a usable frequency; one that
-    // somehow did not would be reported, not dropped.
-    function answerFrom(entries: readonly RsgbEntry[], modes: readonly string[]): DirectoryAnswer {
+    // filterRsgbRecords() let through has a frequency, but not necessarily
+    // one in whole hertz; one without is reported, not dropped, when it is
+    // within `radiusKm` (DirectoryAnswer.unusable), as the preview's entries
+    // reach past it.
+    function answerFrom(entries: readonly RsgbEntry[], modes: readonly string[], radiusKm: number): DirectoryAnswer {
       const records: RepeaterRecord[] = [];
       const unusable: SkippedRepeater[] = [];
       for (const entry of entries) {
         const record = rsgbToRepeaterRecord(entry);
         if (record) {
           records.push(record);
-        } else {
+        } else if (entry.distanceKm <= radiusKm) {
           unusable.push({ repeater: String(entry.record?.repeater || "").trim(), reason: "frequency" });
         }
       }
@@ -1008,7 +1010,7 @@ export function createRepeaterAdapters(
         modes,
         onlyOperational: values.only,
       });
-      return { ...answerFrom(entries, modes), truncated: plan.truncated };
+      return { ...answerFrom(entries, modes, radiusKm), truncated: plan.truncated };
     }
 
     // The query the Query API button runs.
@@ -1063,7 +1065,7 @@ export function createRepeaterAdapters(
       log.logDebug(`RSGB RESULTS ${records.length} fetched, ${deduped.length} unique, ${entries.length} matched`);
 
       return {
-        ...answerFrom(entries, modes),
+        ...answerFrom(entries, modes, radiusKm),
         onImported: (inserted) => {
           // result_count is the point of this event: a query that returns
           // nothing means the filters, the radius or the API are wrong, and

@@ -2806,6 +2806,31 @@ test("narrowing a cached preview counts only the unusable entries still in range
   assert.equal(previewCaption(dom).textContent, "1 in range, 1 just outside (1 this radio cannot use)");
 });
 
+test("an RSGB preview counts only the unusable entries inside the ring", async () => {
+  const { dom, log } = buildHarness();
+  installGeolocation(LONDON);
+  // A tx that is not whole hertz is a repeater to the filter but no record,
+  // so the import skips it as a frequency. The preview filters whole squares
+  // without the radius, which keeps the one some 52 km out (IO91VX).
+  const fractional = { tx: 145612500.5, rx: 145012500 };
+  installRsgbFetch({
+    IO91: [
+      repeaterRecord({ id: 1, repeater: "GB3XP", tx: 145687500, rx: 145087500, locator: "IO91VJ" }),
+      repeaterRecord({ id: 2, repeater: "GB3U1", ...fractional, locator: "IO91WM" }),
+      repeaterRecord({ id: 3, repeater: "GB3U2", ...fractional, locator: "IO91VX" }),
+    ],
+  });
+
+  await openRsgb(dom);
+  await dispatch(geolocateButton(dom), "click");
+  await afterPreviewQuery();
+  assert.equal(previewCaption(dom).textContent, "1 in range (1 this radio cannot use)");
+
+  // The caption's count is what Query API then skips.
+  await dispatch(dom.repeaterQueryFormEl, "submit");
+  assert.ok(log.statuses.includes("Inserted 1 channel(s); skipped 1 outside its frequency range."), log.statuses.join("\n"));
+});
+
 test("Query API pressed while the preview's request is on its way takes that answer", async () => {
   const { dom, table } = buildHarness({ turnstileSiteKey: TURNSTILE_TEST_SITE_KEY });
   installFakeTurnstile();
