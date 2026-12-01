@@ -26,7 +26,7 @@ from webchirp_bridge.channel_rows import (
     DV_FIELD_HEADERS,
     _coerce_csv_vals_for_chirp,
     _memory_from_row_values,
-    _read_memory,
+    _memory_to_overwrite,
     _row_from_memory,
     _row_text_values,
 )
@@ -412,27 +412,6 @@ def _row_location(row: Row) -> Optional[int]:
         return int(str("" if location is None else location).strip())
     except (TypeError, ValueError):
         return None
-
-
-def _memory_to_overwrite(
-    radio: chirp_common.Radio, number: int, unreadable: AbstractSet[int]
-) -> chirp_common.Memory:
-    """The memory a row for ``number`` is compared with and written over.
-
-    What ``_read_memory`` reads, except for a memory that would not decode
-    when the image was read (``unreadable``, the session's
-    ``unreadable_channels``) and still does not: there is nothing current to
-    compare with, so a row supplied for it stands in for the slot as for an
-    empty one. Desktop CHIRP keeps an empty Memory behind a row it could not
-    load (``_refresh_memory``, ``chirp/chirp/wxui/memedit.py:1534-1544``),
-    which is what an edit there starts from. Any other failure is raised.
-    """
-    try:
-        return _read_memory(radio, number)
-    except Exception:
-        if number not in unreadable:
-            raise
-        return chirp_common.Memory(number=number, empty=True)
 
 
 def _memory_slot_key(row: Row, location: int) -> int:

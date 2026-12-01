@@ -28,6 +28,7 @@ from webchirp_bridge.channel_rows import (
     CSV_HEADERS,
     _coerce_csv_vals_for_chirp,
     _memory_from_row_values,
+    _memory_to_overwrite,
     _read_memory,
     _row_from_memory,
 )
@@ -38,7 +39,6 @@ from webchirp_bridge.row_validation import (
     _erased_copy,
     _immutable_policy_errors,
     _memory_slot_key,
-    _memory_to_overwrite,
     _prepare_row_change,
     _row_location,
 )
