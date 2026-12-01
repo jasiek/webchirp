@@ -377,7 +377,9 @@ def _row_extra_findings(
 
     The upload preflight reports all three; the write path
     (``_apply_rows_to_radio_instance``) refuses a "set" row on ``errors``,
-    as it does on the errors of the pass without extras. Applying the
+    as it does on the errors of the pass without extras, and a "skip" row
+    whose extras changed on what ``_memory_findings`` says of the memory it
+    is about to write, which is the one judged here. Applying the
     sidecar to ``existing`` is safe in both: the preflight builds a throwaway
     radio and re-reads each memory, so the mutated setting objects are
     discarded with it, and the write path writes a "set" row's slot from
@@ -396,16 +398,26 @@ def _row_extra_findings(
         judged = existing
     else:
         return list(rejected), [], []
+    errors, warnings = _memory_findings(radio, judged)
+    return list(rejected), errors, warnings
+
+
+def _memory_findings(
+    radio: chirp_common.Radio, memory: chirp_common.Memory
+) -> tuple[list[str], list[str]]:
+    """The driver's ``validate_memory`` on one memory, as (errors, warnings).
+
+    The check a channel's extras are judged by, in the preflight
+    (``_row_extra_findings``) and in the write path's extras-only edit, which
+    writes the memory it judges. A driver that raises instead of answering
+    has refused the channel.
+    """
     try:
-        messages = radio.validate_memory(chirp_common.FrozenMemory(judged))
+        messages = radio.validate_memory(chirp_common.FrozenMemory(memory))
     except Exception as exc:
-        return list(rejected), [str(exc)], []
+        return [str(exc)], []
     warnings, errors = chirp_common.split_validation_msgs(messages)
-    return (
-        list(rejected),
-        [str(error) for error in errors],
-        [str(warning) for warning in warnings],
-    )
+    return [str(error) for error in errors], [str(warning) for warning in warnings]
 
 
 def _validation_column(message: ValidationMessage) -> str:
