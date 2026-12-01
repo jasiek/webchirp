@@ -2783,6 +2783,35 @@ test("while a preview waits for the bot check, the map and the button say so", a
   assert.deepEqual(previewCalls(calls, "/repeaterbook").map((call) => call.init.headers["CF-Turnstile-Response"]), ["token-a"]);
 });
 
+test("with a location but no range, the caption follows the bot check as the button does", async () => {
+  const { dom } = buildHarness({ turnstileSiteKey: TURNSTILE_TEST_SITE_KEY });
+  const turnstile = installManualTurnstile();
+  installFetch([
+    { match: "/repeaterbook/meta", body: META_JSON },
+    { match: "/repeaterbook", body: REPEATERBOOK_RXF },
+  ]);
+  await dispatch(dom.channelImportRepeaterbookEl, "click");
+  // The country bounds the search, so the form can be submitted once the bot
+  // check passes; with the Range box cleared the map has nothing to preview,
+  // and the caption under it is the button's reason, as with no location.
+  await chooseCountry(dom, "PL");
+  await setPreviewPosition(dom);
+  await editField(dom, "radius", "");
+  await afterPreviewQuery();
+  await flush();
+  assert.deepEqual(submitState(dom), { disabled: true, title: CHECKING, caption: CHECKING });
+
+  turnstile.interactive();
+  assert.deepEqual(submitState(dom), { disabled: true, title: TICK_THE_BOX, caption: TICK_THE_BOX });
+  turnstile.ticked();
+  assert.deepEqual(submitState(dom), { disabled: true, title: CHECKING, caption: CHECKING });
+  turnstile.issue("token-a");
+  assert.deepEqual(submitState(dom), { disabled: false, title: "", caption: "" });
+  const expired = "The bot check expired; checking again...";
+  turnstile.expires();
+  assert.deepEqual(submitState(dom), { disabled: true, title: expired, caption: expired });
+});
+
 // No usable frequency: the import reports it as a frequency skip.
 function unusableRepeaterAt(latitude, call) {
   return `
