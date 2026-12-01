@@ -258,8 +258,12 @@ export function createCodeplugIo(ctx: UiContext) {
     // stored yet and may refuse: export the grid as it stands once every cell
     // has its answer, as the upload preflight does.
     await ctx.table.rowChecksSettled();
+    // A copy of that grid: the runtime reads the rows only when the call
+    // reaches the head of its queue, and a cell committed before then is
+    // written into its row as typed.
+    const rows = structuredClone(state.currentRows);
     const csvText = await requireRuntimeApi(state).normalizeRows({
-      rows: state.currentRows,
+      rows,
       // Empty when no radio is selected: the rows are then rendered as CHIRP's
       // generic CSV driver's own.
       sessionId: await ctx.session.currentId(),
