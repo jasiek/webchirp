@@ -238,12 +238,16 @@ export function unmetRequirement(
   return "";
 }
 
-// Whether a form value narrows the search. A string or a parsed position does
-// when it is there at all. The one number filter is a distance, which a blank
+// Whether a form value narrows the search. A parsed position does when it is
+// there at all. A string does when anything is left of it trimmed, as that is
+// all the query URL sends. The one number filter is a distance, which a blank
 // box reads as NaN and which bounds nothing unless it is positive.
 function holdsFilter(value: unknown): boolean {
   if (typeof value === "number") {
     return Number.isFinite(value) && value > 0;
+  }
+  if (typeof value === "string") {
+    return value.trim().length > 0;
   }
   return Boolean(value);
 }
