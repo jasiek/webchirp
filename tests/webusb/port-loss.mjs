@@ -184,6 +184,35 @@ const LOSS_DURING_PREPARE = [
     },
   },
   {
+    // A reopen lets go of the streams before it closes the port, and the
+    // adapter can go while the reader is being cancelled. The teardown closes
+    // the vanished device, whose close never settles: a reopen that closed it
+    // again would wait on that for good, and must not open it either.
+    name: "the stream release of a reopening re-rate",
+    baudRate: 57600,
+    rig: (port) => {
+      const getReader = port.readable.getReader;
+      port.readable.getReader = () => {
+        const reader = getReader();
+        const cancel = reader.cancel;
+        reader.cancel = async () => {
+          port.unplug();
+          await cancel();
+        };
+        return reader;
+      };
+      const close = port.close;
+      port.close = async () => {
+        await close();
+        await new Promise(() => {});
+      };
+    },
+    check: (port) => {
+      assert.equal(port.closes, 1, "only the teardown closes the port");
+      assert.equal(port.opens.length, 1, "a port lost before its reopen is not reopened");
+    },
+  },
+  {
     name: "the control lines",
     baudRate: 9600,
     rig: (port) => {
@@ -194,8 +223,10 @@ const LOSS_DURING_PREPARE = [
   },
 ];
 
-for (const { name, baudRate, capabilities, rig } of LOSS_DURING_PREPARE) {
-  test(`a port lost during ${name} stops prepareClone() as not connected`, async (t) => {
+for (const { name, baudRate, capabilities, rig, check } of LOSS_DURING_PREPARE) {
+  // Bounded: a clone left waiting on a vanished port is the failure, not a
+  // test that never ends.
+  test(`a port lost during ${name} stops prepareClone() as not connected`, { timeout: 5000 }, async (t) => {
     const port = makeRecordingPort(capabilities ? { capabilities } : {});
     // Rigged before the open: an in-place transport has to bring its
     // reconfigure() to the contract check.
@@ -212,6 +243,7 @@ for (const { name, baudRate, capabilities, rig } of LOSS_DURING_PREPARE) {
     assert.equal(bridge.portOptions, null);
     assert.equal(bridge.lastSignals, null);
     assert.equal(port.closed, true);
+    check?.(port);
   });
 }
 
