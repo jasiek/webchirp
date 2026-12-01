@@ -425,6 +425,67 @@ json.dumps({"loaded": _loaded, "edit": _value["current"], "byte": _byte, "valid"
   }
 });
 
+// The FT-4 family's set_settings() writes only the settings whose changed() is
+// true (ft4.py), and CHIRP's set_value() marks a value changed only when it
+// already held one (settings.py), so a value that never loaded and is then
+// filled in stays unchanged as far as the driver can tell. This image's CW ID
+// holds bytes outside the driver's charset, so it loads blank.
+const CHANGED_ONLY_IMAGE = "Yaesu_FT-4VR.img";
+
+test("an edit to a setting CHIRP could not load is written by a driver that writes only changed settings", async () => {
+  const { harness, catalog } = await context();
+  const { match, raw } = await loadImageFor(harness, catalog, CHANGED_ONLY_IMAGE);
+
+  const result = await harness.runPythonJson(
+    `
+def _radio():
+    return _import_radio_class(_m, _c)(memmap.MemoryMapBytes(bytes(
+        chirp_common.CloneModeRadio._strip_metadata(base64.b64decode(_b))[0])))
+def _find(_nodes):
+    for _n in _nodes:
+        if _n["kind"] == "group":
+            _hit = _find(_n["children"])
+            if _hit:
+                return _hit
+        elif _n["id"] == _f:
+            return _n
+    return None
+def _stored(_r):
+    return "".join(chr(int(_x)) for _x in getattr(_r._memobj.settings, _f))
+# CHIRP alone: filling the value in leaves it unchanged in the driver's eyes.
+_bare = [_e for _e in _radio().get_settings().walk() if _e.get_name() == _f][0]
+_bare.value.set_value(_v)
+_r = _radio()
+_payload = _serialize_radio_settings(_r.get_settings())
+_value = _find(_payload)["values"][0]
+_loaded = {"initialized": _value["initialized"], "mutable": _value["mutable"]}
+_before = _stored(_r)
+_value["current"] = _v
+_res = _validate_and_apply_radio_settings(_r, _payload, apply_changes=True)
+json.dumps({"bareChanged": _bare.changed(), "loaded": _loaded, "before": _before,
+            "valid": _res["valid"], "issues": _res["issues"],
+            "reply": _find(_res["settings"])["values"][0], "after": _stored(_r)})
+    `,
+    {
+      _m: match.module,
+      _c: match.className,
+      _b: Buffer.from(raw).toString("base64"),
+      _f: "cw_id",
+      _v: "AB1CD",
+    },
+  );
+
+  assert.deepEqual(result.loaded, { initialized: false, mutable: true });
+  // Once CHIRP marks this value changed itself, the line in
+  // _apply_serialized_settings that does it is redundant: remove it.
+  assert.equal(result.bareChanged, false, "CHIRP now marks a filled-in value changed");
+  assert.equal(result.valid, true, JSON.stringify(result.issues));
+  assert.notEqual(result.before.trimEnd(), "AB1CD");
+  assert.equal(result.after.trimEnd(), "AB1CD", "the CW ID should hold the edit in the image");
+  assert.equal(result.reply.initialized, true);
+  assert.equal(result.reply.current.trimEnd(), "AB1CD");
+});
+
 // A RadioSetting holding several values carries mutability on each value, not
 // on the setting: one locked value must not lock its siblings (issue 98).
 test("a multi-value setting reports mutability per value only", async () => {
