@@ -37,6 +37,7 @@ from webchirp_bridge.radio_settings import _validate_and_apply_radio_settings
 from webchirp_bridge.row_validation import (
     _erased_copy,
     _immutable_policy_errors,
+    _memory_findings,
     _memory_slot_key,
     _prepare_row_change,
     _row_extra_findings,
@@ -262,11 +263,14 @@ def _apply_rows_to_radio_instance(
             # exactly like an untouched one here. Replay the sidecar against
             # the memory that was read a moment ago: it only writes when a
             # value actually differs, so an untouched row still costs nothing.
+            # The memory it would write is judged as the preflight judges an
+            # extras-only edit (_row_extra_findings), and refused or logged
+            # below as a changed channel is.
             extras_changed, _rejected = _apply_row_extras_to_memory(existing, row)
-            if extras_changed:
-                radio.set_memory(existing)
-            continue
-        if action == "set":
+            if not extras_changed:
+                continue
+            validation_errors, warnings = _memory_findings(radio, existing)
+        elif action == "set":
             # What the driver says of the channel with its extras attached,
             # which the pass above, on the row-built memory alone, never
             # sees: the preflight's own check (_row_extra_findings). A value
@@ -292,6 +296,8 @@ def _apply_rows_to_radio_instance(
             _log_debug(f"Channel {number} validation warning: {warning}")
         if action == "erase":
             _erase_memory(radio, number)
+        elif action == "skip":
+            radio.set_memory(existing)
         else:
             radio.set_memory(mem)
             _apply_row_extras(radio, number, row)

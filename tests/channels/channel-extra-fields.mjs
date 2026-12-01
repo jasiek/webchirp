@@ -345,25 +345,40 @@ test("a changed channel the driver refuses with its extras attached is not writt
     (row) => row.Mode === "FM" && row.__extra?.bpfilter !== undefined,
   );
   assert.ok(index >= 0, "the FT-450D image should hold an FM channel with a filter width");
-  // A filter its mode does not offer, alongside an edit to another column,
-  // with every other channel as it was read so the export erases nothing.
-  const rows = loaded.rows.map((row, rowIndex) => (rowIndex === index
-    ? { ...row, Name: "EDITED", __extra: { ...row.__extra, bpfilter: "9.0 kHz" } }
-    : row));
+  const row = loaded.rows[index];
+  // A filter its mode does not offer, on its own -- a row whose columns are
+  // untouched, which the write classifies "skip" -- and alongside an edit to
+  // another column, with every other channel as it was read so the export
+  // erases nothing.
+  const cases = [
+    ["an extras-only edit", { ...row, __extra: { ...row.__extra, bpfilter: "9.0 kHz" } }],
+    ["a column edit", { ...row, Name: "EDITED", __extra: { ...row.__extra, bpfilter: "9.0 kHz" } }],
+  ];
+  for (const [label, edited] of cases) {
+    const rows = loaded.rows.map((entry, rowIndex) => (rowIndex === index ? edited : entry));
+    const result = await harness.runPythonJson(EXPORT_WITH_STRICT_FILTER, {
+      _rows_json: JSON.stringify(rows),
+      _sid: loaded.sessionId,
+    });
 
-  const result = await harness.runPythonJson(EXPORT_WITH_STRICT_FILTER, {
-    _rows_json: JSON.stringify(rows),
-    _sid: loaded.sessionId,
-  });
-
-  assert.deepEqual(result.strictIssues.map((issue) => [issue.rowIndex, issue.column]), [[index, "Extra"]]);
-  assert.equal(result.strictExport?.type, "RuntimeUnsupportedError", JSON.stringify(result.strictExport));
-  assert.match(
-    result.strictExport.message,
-    new RegExp(`^Channel ${loaded.rows[index].Location}: Filter width 9\\.0 kHz is not allowed for mode FM`),
-  );
-  // A warning is the driver's to resolve, as the warning says it will.
-  assert.equal(result.lenientExport, null);
+    assert.deepEqual(
+      result.strictIssues.map((issue) => [issue.rowIndex, issue.column]),
+      [[index, "Extra"]],
+      label,
+    );
+    assert.equal(
+      result.strictExport?.type,
+      "RuntimeUnsupportedError",
+      `${label}: ${JSON.stringify(result.strictExport)}`,
+    );
+    assert.match(
+      result.strictExport.message,
+      new RegExp(`^Channel ${row.Location}: Filter width 9\\.0 kHz is not allowed for mode FM`),
+      label,
+    );
+    // A warning is the driver's to resolve, as the warning says it will.
+    assert.equal(result.lenientExport, null, label);
+  }
 });
 
 // Most drivers that hang extras off a channel (uv5r, h777, btech, anytone...)
