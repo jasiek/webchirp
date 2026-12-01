@@ -221,6 +221,19 @@ const LOSS_DURING_PREPARE = [
       };
     },
   },
+  {
+    // Unplugged by the clock once the control lines are set, so the loss
+    // lands while the bridge sleeps out the 10 ms settle delay.
+    name: "the settle delay",
+    baudRate: 9600,
+    rig: (port) => {
+      const setSignals = port.setSignals;
+      port.setSignals = async (signals) => {
+        await setSignals(signals);
+        setTimeout(() => port.unplug(), 0);
+      };
+    },
+  },
 ];
 
 for (const { name, baudRate, capabilities, rig, check } of LOSS_DURING_PREPARE) {
