@@ -402,7 +402,10 @@ test("a network that sends headers and then stalls falls back to the cache after
 test("a request the page aborts is aborted on the network too", { timeout: 5000 }, async () => {
   // The worker's own signal must not replace the page's: a fetch the page
   // gave up on, or a navigation the user stopped, still ends at the network.
-  const { site, offline } = setup();
+  // The fallback timeout outlasts the test, so the abort recorded can only be
+  // the page's: the cache answering first would abort the request too,
+  // whether the page's signal was passed on or not.
+  const { site, offline } = setup(BUILD_A, { timeoutMs: 10_000 });
   await offline.sync();
   const url = `${SCOPE}radio-catalog.json`;
   site.stalled.add(url);
