@@ -57,7 +57,9 @@ const BUILD_C = deploy("cccccccccc", {
 // recorded; it can be taken offline, made to fail one URL, made to hang
 // (everything, or one URL; before the headers, or partway through the body),
 // made to send one URL's body slowly, or switched to another deploy --
-// including after the manifest has been read.
+// including after the manifest has been read. Like fetch(), it honours the
+// request's signal -- the RequestInit's, which replaces the Request's own --
+// and records every request aborted.
 function createSite(initial) {
   const retained = {};
   const site = {
@@ -81,22 +83,37 @@ function createSite(initial) {
     // URLs whose body arrives in small pieces, TRICKLE_MS apart.
     trickling: new Set(),
     requests: [],
+    // URLs whose request was aborted, in the order it happened.
+    aborted: [],
     // Called with each URL before it is answered, so a test can deploy mid-sync.
     onRequest: (/** @type {string} */ _url) => {},
-    async fetch(input) {
+    async fetch(input, init = {}) {
       const url = typeof input === "string" ? input : input.url;
+      const signal = init.signal ?? (typeof input === "string" ? undefined : input.signal);
+      // What an abort does to whatever is still pending: the answer, or the
+      // rest of the body, fails with the signal's reason.
+      const pending = [];
+      signal?.addEventListener("abort", () => {
+        site.aborted.push(url);
+        for (const fail of pending) {
+          fail(signal.reason);
+        }
+      }, { once: true });
       site.requests.push(url);
       site.onRequest(url);
       if (site.offline) {
         throw new TypeError("Failed to fetch");
       }
       if (site.hang || site.stalled.has(url)) {
-        return new Promise(() => {});
+        return new Promise((_resolve, reject) => {
+          pending.push(reject);
+        });
       }
       if (site.stalledBodies.has(url)) {
         return new Response(new ReadableStream({
           start(controller) {
             controller.enqueue(new TextEncoder().encode("the first part"));
+            pending.push((reason) => controller.error(reason));
           },
         }));
       }
@@ -157,7 +174,7 @@ function setup(initial = BUILD_A, options = {}) {
   const offline = createOfflineCache({
     scope: SCOPE,
     caches,
-    fetch: (input) => site.fetch(input),
+    fetch: (input, init) => site.fetch(input, init),
     notify: (message) => messages.push(message),
     timeoutMs: 20,
     stallMs: STALL_MS,
@@ -327,6 +344,7 @@ test("online, a page comes from the network: the latest deploy", async () => {
   site.current = BUILD_B;
   assert.equal(await bodyOf(offline.respond(navigation(`${SCOPE}?radio=uv5r`))), "<p>B</p>");
   assert.equal(await bodyOf(offline.respond(subresource(`${SCOPE}radio-catalog.json`))), '{"b":1}');
+  assert.deepEqual(site.aborted, [], "an answer the page is given is not aborted");
 });
 
 test("offline, a page comes from the cached build whatever its query", async () => {
@@ -358,6 +376,48 @@ test("a network that never answers falls back to the cache after the timeout", a
   await offline.sync();
   site.hang = true;
   assert.equal(await bodyOf(offline.respond(navigation(SCOPE))), "<p>A</p>");
+  // Abandoned, the request is aborted rather than left open for as long as
+  // the worker lives.
+  assert.deepEqual(site.aborted, [SCOPE]);
+});
+
+test("a network that sends headers and then stalls falls back to the cache after the timeout", { timeout: 5000 }, async () => {
+  // fetch() resolves at the headers, so a timeout on it alone would hand the
+  // page a body that never finishes while a complete copy sits in the cache.
+  const { site, offline } = setup();
+  await offline.sync();
+  site.stalledBodies.add(`${SCOPE}index.html`);
+  site.stalledBodies.add(`${SCOPE}radio-catalog.json`);
+  // The source is checked before the body is read: a stalled body never ends.
+  const page = offline.respond(navigation(`${SCOPE}index.html`), { clientId: "stalled-tab" });
+  await page;
+  assert.equal(offline.pageSource("stalled-tab"), "cache_after_timeout");
+  assert.equal(await bodyOf(page), "<p>A</p>");
+  assert.equal(await bodyOf(offline.respond(subresource(`${SCOPE}radio-catalog.json`))), '{"a":1}');
+  // Abandoned, each request is aborted: neither the fetch nor the read of
+  // its body is left waiting for a body that never ends.
+  assert.deepEqual(site.aborted, [`${SCOPE}index.html`, `${SCOPE}radio-catalog.json`]);
+});
+
+test("a request the page aborts is aborted on the network too", { timeout: 5000 }, async () => {
+  // The worker's own signal must not replace the page's: a fetch the page
+  // gave up on, or a navigation the user stopped, still ends at the network.
+  // The fallback timeout outlasts the test, so the abort recorded can only be
+  // the page's: the cache answering first would abort the request too,
+  // whether the page's signal was passed on or not.
+  const { site, offline } = setup(BUILD_A, { timeoutMs: 10_000 });
+  await offline.sync();
+  const url = `${SCOPE}radio-catalog.json`;
+  site.stalled.add(url);
+  const synced = site.requests.length;
+  const page = new AbortController();
+  const answer = offline.respond(new Request(url, { signal: page.signal }));
+  while (site.requests.indexOf(url, synced) === -1) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  page.abort();
+  assert.deepEqual(site.aborted, [url]);
+  await answer;
 });
 
 test("a server that cannot answer just now falls back to the cache", async () => {
