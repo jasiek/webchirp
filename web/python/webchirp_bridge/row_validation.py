@@ -20,6 +20,7 @@ from webchirp_bridge.channel_extra import (
     ROW_EXTRA_KEY,
     _apply_row_extras_to_memory,
     _memory_once_written,
+    _row_extras_from_memory,
 )
 from webchirp_bridge.channel_rows import (
     CSV_HEADERS,
@@ -322,21 +323,26 @@ def _extras_target(
 ) -> chirp_common.Memory:
     """The memory a row's extras will be replayed onto when it is written.
 
-    ``existing`` itself, except for a row written to a slot that is empty in
-    the image: most drivers build no extras for an empty slot, so the write
-    path replays the sidecar onto the memory read back after ``mem`` is
-    written (``_apply_row_extras``). The same write is made here, on a copy of
-    the radio, since ``radio`` may be the per-edit check's shared instance.
-    Only a row that carries a sidecar pays for the copy.
+    A "set" row's sidecar is replayed onto the memory read back after ``mem``
+    is written (``_apply_row_extras``), so an extra the sidecar does not name
+    is whatever that write left in the slot: the driver's default for the
+    many drivers that clear the record first, not the previous occupant's
+    value. The editor stores only the extras the user changed on a channel
+    created, pasted or imported over a slot (``channel-extra.ts``), and most
+    drivers build no extras at all for an empty slot, so the same write is
+    made here, on a copy of the radio, since ``radio`` may be the per-edit
+    check's shared instance.
+
+    ``existing`` stands in for it, without the copy, for any other row, and
+    for a sidecar that names every extra ``existing`` holds -- a row read
+    from the image carries them all -- since that sidecar sets each of them
+    whatever the write left.
     """
     stored = row.get(ROW_EXTRA_KEY)
-    if (
-        action != "set"
-        or not existing.empty
-        or getattr(existing, "extra", None)
-        or not isinstance(stored, dict)
-        or not stored
-    ):
+    if action != "set" or not isinstance(stored, dict) or not stored:
+        return existing
+    held = _row_extras_from_memory(existing)
+    if held and held.keys() <= stored.keys():
         return existing
     try:
         return _memory_once_written(_scratch_copy(radio), mem.dupe())
@@ -370,10 +376,11 @@ def _row_extra_findings(
     ever called, and a changed row is validated in
     ``_prepare_and_validate_memory`` as the row builds it, with no extras at
     all (issue #356). So a changed row that carries a sidecar is validated
-    again with the extras the write will leave on it: the slot's own, with
-    the sidecar applied. A row without one is left to the driver's defaults
-    (``_apply_row_extras_to_memory``), so it has no extras to judge. The
-    caller drops what the pass without extras already reported.
+    again with the extras the write will leave on it: the slot's once ``mem``
+    is written (``_extras_target``), with the sidecar applied. A row without
+    one is left to the driver's defaults (``_apply_row_extras_to_memory``),
+    so it has no extras to judge. The caller drops what the pass without
+    extras already reported.
 
     The upload preflight reports all three; the write path
     (``_apply_rows_to_radio_instance``) refuses a "set" row on ``errors``,
