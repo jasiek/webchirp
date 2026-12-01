@@ -251,9 +251,9 @@ async function eachLimited<T>(items: T[], limit: number, task: (item: T) => Prom
   }));
 }
 
-// Resolve with the network's answer, or reject once ms have passed without
-// one. The fetch itself carries on, so a slow answer still lands in the HTTP
-// cache for next time.
+// Resolve with promise's value, or reject with a NetworkTimeout once ms have
+// passed without one. It only stops waiting: ending the work behind promise
+// is the caller's job, as networkFirst aborts the request it gives up on.
 function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new NetworkTimeout(`no answer within ${ms} ms`)), ms);
