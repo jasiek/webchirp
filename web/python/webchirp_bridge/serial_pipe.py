@@ -161,7 +161,15 @@ class WebSerialPipe:
         return len(payload)
 
     def read(self, count: int = 1) -> bytes:
-        """Read up to count bytes from JS serial bridge with timeout semantics."""
+        """Read up to count bytes from JS serial bridge with timeout semantics.
+
+        A count of 0 or less returns ``b""`` without touching the port, as
+        pyserial's ``Serial.read`` does: a driver that reads a body of the
+        length its header gives, then a checksum byte, must not lose the
+        checksum to an empty body.
+        """
+        if int(count) <= 0:
+            return b""
         timeout_ms = max(1, int(float(self.timeout) * 1000))
         data = _js_to_py(_await_js(serial_read_bytes(int(count), timeout_ms)))
         return bytes((int(x) & 0xFF) for x in data)
