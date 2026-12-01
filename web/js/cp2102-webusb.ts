@@ -304,7 +304,6 @@ export class Cp2102SerialPort extends WebUsbTransport implements SerialTransport
   _inPacketSize: number;
   _dtr: boolean;
   _rts: boolean;
-  _claimed: boolean;
   _closed: boolean;
 
   // options.usb is the WebUSB loss-event source (navigator.usb by default).
@@ -320,7 +319,6 @@ export class Cp2102SerialPort extends WebUsbTransport implements SerialTransport
     this._inPacketSize = 64;
     this._dtr = false;
     this._rts = false;
-    this._claimed = false;
     this._closed = false;
   }
 
@@ -505,19 +503,7 @@ export class Cp2102SerialPort extends WebUsbTransport implements SerialTransport
     this._closed = false;
 
     await this._openDevice("CP2102");
-
-    // Past this point the device is owned, so every failure has to give it back
-    // before it propagates. Otherwise a rejected open leaves the interface
-    // claimed and every retry fails at claimInterface with a misleading
-    // "another driver may already control it" — the first failure poisons all
-    // the later ones. The app's bridge happens to tear down after a failed
-    // open, but the loopback page only closes a port that opened.
-    try {
-      await this._setUpChip(() => this._initialize(baudRate, framing));
-    } catch (error) {
-      await this._releaseDevice();
-      throw error;
-    }
+    await this._setUpChip(() => this._initialize(baudRate, framing));
   }
 
   async _initialize(baudRate: number, framing: ChipFraming): Promise<void> {
@@ -525,7 +511,6 @@ export class Cp2102SerialPort extends WebUsbTransport implements SerialTransport
     const iface = configuration.interfaces[0];
     this._interfaceNumber = iface.interfaceNumber;
     await this._claimInterface("CP2102", this._interfaceNumber);
-    this._claimed = true;
 
     // Select the bulk pair explicitly rather than by direction: parts in this
     // family that expose GPIO carry other endpoint types on the same interface.
@@ -572,24 +557,6 @@ export class Cp2102SerialPort extends WebUsbTransport implements SerialTransport
 
     this._setupStreams();
     this._watchDisconnect();
-  }
-
-  // Hand the device back, best effort. Used by both the failed-open rollback
-  // and close().
-  async _releaseDevice() {
-    if (this._claimed) {
-      try {
-        await this.device.releaseInterface(this._interfaceNumber);
-      } catch {
-        // Interface may already be released or the device gone.
-      }
-      this._claimed = false;
-    }
-    try {
-      await this.device.close();
-    } catch {
-      // Ignore close errors.
-    }
   }
 
   // Web Serial-style signal control: only the provided keys change.

@@ -468,6 +468,79 @@ test("every chip driver names a failure in its own chip setup", async () => {
   }
 });
 
+// The ownership a real USBDevice enforces, which the loopback fake does not:
+// opening a device already open is refused (InvalidStateError), and so is
+// claiming an interface already claimed (NetworkError, the busy-interface
+// error). Counts what the driver gives back.
+function enforceUsbOwnership(device) {
+  const held = { open: false, claimed: false, released: 0, closed: 0 };
+  const { open, close, claimInterface, releaseInterface } = device;
+  device.open = async () => {
+    if (held.open) {
+      throw new DOMException("The device is already open.", "InvalidStateError");
+    }
+    await open();
+    held.open = true;
+  };
+  device.close = async () => {
+    held.closed += 1;
+    held.open = false;
+    await close();
+  };
+  device.claimInterface = async (interfaceNumber) => {
+    if (held.claimed) {
+      throw new DOMException("Unable to claim interface.", "NetworkError");
+    }
+    await claimInterface(interfaceNumber);
+    held.claimed = true;
+  };
+  device.releaseInterface = async (interfaceNumber) => {
+    held.released += 1;
+    held.claimed = false;
+    await releaseInterface(interfaceNumber);
+  };
+  return held;
+}
+
+// A setup that fails once the device is open has to give it back, claimed
+// interface and all, whatever failed: a port that keeps it fails every retry
+// at the open or the claim, naming the wrong problem. Nothing else will give
+// it back: the loopback page closes only a port that opened.
+test("every chip driver hands the device back when its setup fails", async () => {
+  for (const chip of CHIP_NAMES) {
+    const { port, device } = createChipLoopbackPort(chip, { usb: makeEmitter(), latencyMs: 1 });
+    const held = enforceUsbOwnership(device);
+    const healthy = device.controlTransferOut;
+    device.controlTransferOut = async () => ({ status: "stall" });
+
+    await assert.rejects(port.open(OPEN_OPTIONS), (error) => {
+      assert.ok(isUsbChipSetupFailed(error), `${chip}: got ${error.name}: ${error.message}`);
+      return true;
+    }, chip);
+    assert.deepEqual(held, { open: false, claimed: false, released: 1, closed: 1 }, chip);
+
+    // So the retry against a chip that now answers opens.
+    device.controlTransferOut = healthy;
+    await port.open(OPEN_OPTIONS);
+    assert.ok(port.readable, chip);
+    await port.close();
+  }
+});
+
+test("every chip driver closes the device when its interface claim fails", async () => {
+  for (const chip of CHIP_NAMES) {
+    const { port, device } = createChipLoopbackPort(chip, { usb: makeEmitter(), latencyMs: 1 });
+    const held = enforceUsbOwnership(device);
+    device.claimInterface = async () => {
+      throw new DOMException("The interface number provided is not supported by the device in its current configuration.", "NotFoundError");
+    };
+
+    await assert.rejects(port.open(OPEN_OPTIONS), /could not claim USB interface 0/, chip);
+    // Nothing was claimed, so nothing is released; the device is still closed.
+    assert.deepEqual(held, { open: false, claimed: false, released: 0, closed: 1 }, chip);
+  }
+});
+
 // An open refused because the device is gone keeps Chromium's NotFoundError,
 // which analytics counts as a disconnect: the adapter was unplugged after the
 // chooser, while the connect waited on the runtime. The user's machine
