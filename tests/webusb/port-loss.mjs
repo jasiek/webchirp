@@ -260,6 +260,32 @@ for (const { name, baudRate, capabilities, rig, check } of LOSS_DURING_PREPARE) 
   });
 }
 
+// The settle delay is for a radio on the other end of a port; once the
+// adapter has gone during the control lines there is none, and the clone
+// stops there rather than sleeping the delay out first.
+test("a port lost during the control lines does not wait out the settle delay", async (t) => {
+  const port = makeRecordingPort();
+  port.setSignals = async () => {
+    port.unplug();
+  };
+  const { bridge } = await openContractBridge(t, port);
+  // Frozen from here: a clone that sleeps out the delay never gets past it.
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+
+  let outcome = "still waiting out the settle delay";
+  bridge.prepareClone(true, true, 350, 9600).then(
+    () => {
+      outcome = "prepared";
+    },
+    (error) => {
+      outcome = error.message;
+    },
+  );
+  await tick();
+
+  assert.equal(outcome, "Port is not connected.");
+});
+
 // The backstop for a path nobody has found yet: a teardown that skipped the
 // report stands in for it. The call that finds the port gone reports it, so
 // the clone buttons go after one failed attempt instead of never.

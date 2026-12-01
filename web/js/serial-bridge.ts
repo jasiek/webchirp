@@ -581,6 +581,10 @@ export class SerialBridge {
         // Some adapters/browsers may not support control line changes.
       }
     }
+    // Nothing is left to settle on a port that went with its control lines.
+    if (this.port !== port) {
+      throw this._notConnected();
+    }
     const settle = Math.max(0, Number(settleMs || 0));
     await new Promise((resolve) => setTimeout(resolve, settle));
     if (this.port !== port) {
