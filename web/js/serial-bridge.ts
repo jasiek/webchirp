@@ -741,6 +741,12 @@ export class SerialBridge {
       return;
     }
     await this._releaseStreams();
+    // Lost while the reader was being cancelled: the teardown has closed the
+    // port already, and a vanished device's close may never settle, so it is
+    // not closed (and waited on) a second time here.
+    if (this.port !== port) {
+      throw this._notConnected();
+    }
     // Snapshotted only now, and installed below before the next loop starts.
     // Both halves matter: _releaseStreams() has cancelled the reader and waited
     // for the loop, so nothing can append after this line -- read any earlier
