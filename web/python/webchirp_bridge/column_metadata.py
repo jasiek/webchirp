@@ -247,8 +247,9 @@ def _column_metadata_for_session(session: Optional[RadioSession]) -> dict[str, A
     if session.unreadable_channels:
         # The memories get_memory raised on when the image was read: absent
         # from the rows, but not empty, and an upload leaves them as they are
-        # (_apply_rows_to_radio_instance). The grid's empty-memory rows must
-        # not offer one of them as a free slot to type into.
+        # unless a row is written over one (_apply_rows_to_radio_instance).
+        # The grid's empty-memory rows must not offer one of them as a free
+        # slot to type into.
         metadata["columns"]["Location"]["unreadable"] = sorted(
             session.unreadable_channels
         )

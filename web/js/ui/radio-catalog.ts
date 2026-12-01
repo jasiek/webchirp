@@ -1,5 +1,5 @@
 import { requireRuntimeApi } from "./state.ts";
-import { makeModelLabel } from "./format.ts";
+import { errorSummary, makeModelLabel } from "./format.ts";
 import { radioEventParams, trackEvent } from "./analytics.ts";
 import { DEFAULT_DRIVER_SET, QUANSHENG_UNOFFICIAL_DRIVER_SET } from "../python-sources.ts";
 import type { UiContext } from "../types/ui-context.js";
@@ -525,6 +525,37 @@ export function createRadioCatalog(ctx: UiContext) {
     applyRadioMetadata(metadata);
   }
 
+  // Re-read which memories a session still holds as undecodable, once an
+  // upload or a binary export from it has succeeded. A row written over one
+  // of them makes it decode, and the runtime stops protecting it
+  // (_apply_rows_to_radio_instance, web/python/webchirp_bridge/radio_memories.py),
+  // so the grid must stop drawing it locked and refusing to fill it. Only
+  // that list is taken from the session's schema: nothing else in it changed,
+  // and applying it whole would read the write as a change of radio
+  // (adoptPowerLevels resets the undo history). It is updated in place, so
+  // the grid keeps its elements, and the cell being edited its focus. A write
+  // never adds such a memory, so a schema that lists none asks nothing. As
+  // for the download's refresh, a session no longer current is left alone,
+  // and a failure only reaches the debug panel: the write itself succeeded.
+  async function refreshUnreadableChannels(session: RadioSessionHandle | null, operation: string): Promise<void> {
+    if (!ctx.session.isCurrent(session) || !state.radioMetadata.columns.Location?.unreadable?.length) {
+      return;
+    }
+    let metadata: RadioMetadata;
+    try {
+      metadata = await fetchRadioMetadata(session);
+    } catch (error) {
+      log.logDebug(`RADIO METADATA refresh after ${operation} failed: ${errorSummary(error)}`);
+      return;
+    }
+    const location = state.radioMetadata.columns.Location;
+    if (!ctx.session.isCurrent(session) || !location) {
+      return;
+    }
+    location.unreadable = metadata.columns.Location?.unreadable ?? [];
+    ctx.table.render();
+  }
+
   function bindEvents() {
     // Keep switching links available even if catalog loading fails. Missing or
     // empty parameters select CHIRP; any other set offers a return to the root.
@@ -598,5 +629,6 @@ export function createRadioCatalog(ctx: UiContext) {
     fetchSessionMetadata,
     applyRadioMetadata,
     loadSelectedRadioMetadata,
+    refreshUnreadableChannels,
   };
 }

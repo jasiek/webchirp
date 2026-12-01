@@ -32,7 +32,7 @@ from webchirp_bridge.runtime_errors import RuntimeUnsupportedError
 from webchirp_bridge.session import resolve_optional_session
 
 if TYPE_CHECKING:
-    from typing import Any, Optional, Sequence
+    from typing import AbstractSet, Any, Optional, Sequence
     from webchirp_bridge.session import RadioSession
 
     # A channel as it crosses the JS/Python boundary: one JSON object per channel,
@@ -180,6 +180,27 @@ def _read_memory(radio: chirp_common.Radio, number: int) -> chirp_common.Memory:
     if isinstance(radio, chirp_common.ExternalMemoryProperties):
         mem = radio.get_memory_extra(mem)
     return mem
+
+
+def _memory_to_overwrite(
+    radio: chirp_common.Radio, number: int, unreadable: AbstractSet[int]
+) -> chirp_common.Memory:
+    """The memory a row for ``number`` is compared with and written over.
+
+    What ``_read_memory`` reads, except for a memory that would not decode
+    when the image was read (``unreadable``, the session's
+    ``unreadable_channels``) and still does not: there is nothing current to
+    compare with, so a row supplied for it stands in for the slot as for an
+    empty one. Desktop CHIRP keeps an empty Memory behind a row it could not
+    load (``_refresh_memory``, ``chirp/chirp/wxui/memedit.py:1534-1544``),
+    which is what an edit there starts from. Any other failure is raised.
+    """
+    try:
+        return _read_memory(radio, number)
+    except Exception:
+        if number not in unreadable:
+            raise
+        return chirp_common.Memory(number=number, empty=True)
 
 
 def parse_csv(csv_text: str, session_id: str = "") -> dict[str, Any]:
