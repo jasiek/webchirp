@@ -292,7 +292,7 @@ export interface OfflineCache {
   pageSource(clientId: string): PageSource | null;
   /** Cache the deployed build if it is not the current one; never throws. */
   sync(): Promise<OfflineState>;
-  /** The build served offline, if any. */
+  /** The build served offline, if any; never throws: an unreadable state is none. */
   state(): Promise<OfflineState>;
 }
 
@@ -361,9 +361,10 @@ export function createOfflineCache(env: OfflineEnv): OfflineCache {
     return statePromise;
   }
 
-  // The state for routing a request, where an unreadable one counts as none:
-  // the request goes to the network as on a first visit, instead of failing
-  // while the network is fine. Never for deciding what to cache or prune --
+  // The state for routing a request or telling a page what is cached, where
+  // an unreadable one counts as none: the request goes to the network as on a
+  // first visit, instead of failing while the network is fine, and the page
+  // still hears how it was loaded. Never for deciding what to cache or prune --
   // syncOnce reads state() itself, because taking an unreadable state for
   // none there would commit a build with no previous one and delete the
   // cached build.
@@ -637,5 +638,5 @@ export function createOfflineCache(env: OfflineEnv): OfflineCache {
     return url.origin === cdnOrigin ? cacheFirstCdn(request, url, waitUntil) : null;
   }
 
-  return { respond, pageSource, sync, state };
+  return { respond, pageSource, sync, state: stateOrEmpty };
 }

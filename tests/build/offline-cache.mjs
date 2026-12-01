@@ -420,6 +420,17 @@ test("a sync whose state read fails keeps the cached build and tries again next 
   assert.equal(resumed.previous?.buildHash, BUILD_A.buildHash);
 });
 
+// web/sw.ts answers a page asking which build is cached with state() and the
+// page's source together, so a state() that rejected would leave the page
+// without either.
+test("a page asking what is cached is answered while the state cannot be read", async () => {
+  const { caches, site, offline } = setup();
+  await offline.sync();
+  failNextStateRead(caches);
+  const restarted = restartWorker(caches, site);
+  assert.deepEqual(await restarted.state(), { current: null, previous: null }, "an unreadable state is reported as none");
+});
+
 test("a server that cannot answer just now falls back to the cache", async () => {
   const { site, offline } = setup();
   await offline.sync();
