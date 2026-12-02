@@ -67,6 +67,7 @@ export function createUiController() {
     // reorder shortcuts stand down while one is open.
     isAnyModalOpen: () =>
       notice.isModalOpen()
+      || ctx.codeplugIo.isImportChoiceModalOpen()
       || ctx.repeaterQuery.isModalOpen()
       || ctx.repeaterMap.isModalOpen()
       || ctx.channelExtra.isModalOpen()
