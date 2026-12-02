@@ -360,6 +360,91 @@ test("a network that never answers falls back to the cache after the timeout", a
   assert.equal(await bodyOf(offline.respond(navigation(SCOPE))), "<p>A</p>");
 });
 
+// The worker as the browser restarts it over the same Cache Storage: nothing
+// held in memory, so its first request reads the offline state again.
+function restartWorker(caches, site, messages = []) {
+  return createOfflineCache({
+    scope: SCOPE,
+    caches,
+    fetch: (input) => site.fetch(input),
+    notify: (message) => messages.push(message),
+    timeoutMs: 20,
+    stallMs: STALL_MS,
+  });
+}
+
+// Make every open of the offline-state cache fail the way a browser's storage
+// backend sometimes does, until the function returned is called.
+function failStateReads(caches) {
+  const open = caches.open.bind(caches);
+  let failing = true;
+  caches.open = async (name) => {
+    if (failing && name.endsWith("-state")) {
+      throw new DOMException("Unexpected internal error.", "UnknownError");
+    }
+    return open(name);
+  };
+  return () => {
+    failing = false;
+  };
+}
+
+test("a state read that fails does not keep a worker off the network", async () => {
+  const { caches, site, offline } = setup();
+  await offline.sync();
+  const recover = failStateReads(caches);
+  const restarted = restartWorker(caches, site);
+  site.current = BUILD_B;
+  assert.equal(await bodyOf(restarted.respond(navigation(SCOPE))), "<p>B</p>", "the network still answers");
+
+  // The failed read is not kept: the next request reads the state again and
+  // finds the cached build.
+  recover();
+  site.offline = true;
+  assert.equal(await bodyOf(restarted.respond(navigation(SCOPE))), "<p>A</p>");
+});
+
+test("a sync whose state read fails keeps the cached build and tries again next time", async () => {
+  const { caches, site, offline } = setup();
+  await offline.sync();
+  const recover = failStateReads(caches);
+  const messages = [];
+  const restarted = restartWorker(caches, site, messages);
+  site.current = BUILD_B;
+  // Taking an unreadable state for none would commit B with no previous
+  // build and prune A's cache, which an open tab may still boot from. Every
+  // read fails for the whole sync, which still answers rather than throwing.
+  const state = await restarted.sync();
+  assert.equal(state.current, null, "an unreadable state is reported as none");
+  assert.equal(messages.at(-1)?.event, "error");
+  assert.ok((await caches.keys()).includes("webchirp-offline-v1-build-aaaaaaaaaa"));
+
+  // The next sync reads the state again rather than keeping the failure.
+  recover();
+  const resumed = await restarted.sync();
+  assert.equal(resumed.current?.buildHash, BUILD_B.buildHash);
+  assert.equal(resumed.previous?.buildHash, BUILD_A.buildHash);
+});
+
+// web/sw.ts answers a page asking which build is cached with state() and the
+// page's source together, so a state() that rejected would leave the page
+// without either.
+test("a page asking what is cached is answered while the state cannot be read", async () => {
+  const { caches, site, offline } = setup();
+  await offline.sync();
+  failStateReads(caches);
+  const restarted = restartWorker(caches, site);
+  assert.deepEqual(await restarted.state(), { current: null, previous: null }, "an unreadable state is reported as none");
+});
+
+test("a CDN file is still answered while the state cannot be read", async () => {
+  const { caches, site, offline } = setup();
+  await offline.sync();
+  failStateReads(caches);
+  const restarted = restartWorker(caches, site);
+  assert.equal(await bodyOf(restarted.respond(subresource(CDN_FILE))), "wasm");
+});
+
 test("a server that cannot answer just now falls back to the cache", async () => {
   const { site, offline } = setup();
   await offline.sync();
