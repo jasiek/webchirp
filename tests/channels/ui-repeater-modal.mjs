@@ -2836,7 +2836,9 @@ test("Query API inserts what the map preview already fetched, cut to its radius,
   await setPreviewPosition(dom);
   await editField(dom, "radius", "20");
   await afterPreviewQuery();
-  assert.match(previewCaption(dom).textContent, /^1 in range, 1 just outside/);
+  // The preview fetched 30 km, but counts only the unusable entry inside the
+  // 20 km ring: the one Query API is about to skip.
+  assert.equal(previewCaption(dom).textContent, "1 in range, 1 just outside (1 this radio cannot use)");
   assert.equal(dom.repeaterQuerySubmitEl.disabled, false);
 
   await dispatch(dom.repeaterQueryFormEl, "submit");
@@ -2849,6 +2851,54 @@ test("Query API inserts what the map preview already fetched, cut to its radius,
   assert.deepEqual(table.inserted[0].rows.map((row) => row.Name), ["SRA"]);
   assert.ok(log.statuses.includes("Inserted 1 channel(s); skipped 1 outside its frequency range."), log.statuses.join("\n"));
   assert.ok(log.debug.some((line) => /range=20.*\(answered from the map preview\)$/.test(line)), log.debug.join("\n"));
+});
+
+test("narrowing a cached preview counts only the unusable entries still in range", async () => {
+  const { dom } = buildHarness();
+  const calls = installFetch([
+    { match: "/meta", body: META_JSON },
+    {
+      match: "/przemienniki",
+      body: previewRxf(NEAR_11KM, NEAR_21KM, unusableRepeaterAt(PREVIEW_LAT + 0.1, "U1"), unusableRepeaterAt(PREVIEW_LAT + 0.189, "U2")),
+    },
+  ]);
+  await dispatch(dom.channelImportPrzemiennikiEl, "click");
+  await setPreviewPosition(dom);
+  await afterPreviewQuery();
+  assert.equal(previewCaption(dom).textContent, "2 in range (2 this radio cannot use)");
+
+  // Answered from the body fetched for 30 km, which still holds the unusable
+  // entry at 21 km. It is outside the ring now, so Query API would not skip
+  // it, and the caption must not count it.
+  await editField(dom, "radius", "20");
+  await afterPreviewQuery();
+  assert.equal(previewCalls(calls, "/przemienniki").length, 1, "narrowing asks nothing");
+  assert.equal(previewCaption(dom).textContent, "1 in range, 1 just outside (1 this radio cannot use)");
+});
+
+test("an RSGB preview counts only the unusable entries inside the ring", async () => {
+  const { dom, log } = buildHarness();
+  installGeolocation(LONDON);
+  // A tx that is not whole hertz is a repeater to the filter but no record,
+  // so the import skips it as a frequency. The preview filters whole squares
+  // without the radius, which keeps the one some 52 km out (IO91VX).
+  const fractional = { tx: 145612500.5, rx: 145012500 };
+  installRsgbFetch({
+    IO91: [
+      repeaterRecord({ id: 1, repeater: "GB3XP", tx: 145687500, rx: 145087500, locator: "IO91VJ" }),
+      repeaterRecord({ id: 2, repeater: "GB3U1", ...fractional, locator: "IO91WM" }),
+      repeaterRecord({ id: 3, repeater: "GB3U2", ...fractional, locator: "IO91VX" }),
+    ],
+  });
+
+  await openRsgb(dom);
+  await dispatch(geolocateButton(dom), "click");
+  await afterPreviewQuery();
+  assert.equal(previewCaption(dom).textContent, "1 in range (1 this radio cannot use)");
+
+  // The caption's count is what Query API then skips.
+  await dispatch(dom.repeaterQueryFormEl, "submit");
+  assert.ok(log.statuses.includes("Inserted 1 channel(s); skipped 1 outside its frequency range."), log.statuses.join("\n"));
 });
 
 test("Query API pressed while the preview's request is on its way takes that answer", async () => {
