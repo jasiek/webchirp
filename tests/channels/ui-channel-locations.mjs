@@ -15,6 +15,7 @@ import { installIndexPage } from "../support/index-page.mjs";
 import {
   channelRows,
   clickLocationButton,
+  dispatch,
   domEvent,
   flushMicrotasks,
   importSampleCsv,
@@ -273,6 +274,43 @@ test("removing a channel frees its memory and moves no other channel", async () 
 
   assert.deepEqual(tableLocations(document), ["0", "25", "26", "124"]);
   assert.deepEqual(tableNames(document), ["Alpha", "HTAC1", "HTAC2", "VCALL"]);
+});
+
+test("a full codeplug's surplus row is not mistaken for an undeletable memory 0", async () => {
+  // Issue #365: on a 0-indexed radio whose memory 0 cannot be deleted, the
+  // blank Location of a row inserted into a full codeplug read as memory 0,
+  // so neither Remove nor Cut could get rid of it.
+  const { document } = await bootWithRows(
+    [
+      { Location: "0", Name: "Fixed", Frequency: "462.562500" },
+      { Location: "1", Name: "Alpha", Frequency: "146.520000" },
+      { Location: "2", Name: "Bravo", Frequency: "146.940000" },
+    ],
+    { min: 0, max: 2, undeletable: [0] },
+  );
+  click(document, "#channel-insert");
+  await flushMicrotasks();
+  assert.deepEqual(tableLocations(document), ["0", "1", "2", ""], "the surplus row has no memory");
+  assert.deepEqual(selectedNames(document), [""], "the surplus row is the selection");
+
+  click(document, "#channel-remove");
+  await flushMicrotasks();
+  assert.deepEqual(tableNames(document), ["Fixed", "Alpha", "Bravo"]);
+
+  click(document, "#channel-insert");
+  await flushMicrotasks();
+  assert.deepEqual(tableLocations(document), ["0", "1", "2", ""]);
+  assert.deepEqual(selectedNames(document), [""]);
+  const clipboard = new Map();
+  await dispatch(document.body, "cut", { clipboardData: { setData: (type, text) => clipboard.set(type, text) } });
+  assert.equal(clipboard.size, 1, "the surplus row reached the clipboard");
+  assert.deepEqual(tableNames(document), ["Fixed", "Alpha", "Bravo"]);
+
+  // Memory 0 itself is still refused.
+  clickLocationButton(document, 0);
+  click(document, "#channel-remove");
+  await flushMicrotasks();
+  assert.deepEqual(tableNames(document), ["Fixed", "Alpha", "Bravo"]);
 });
 
 test("move swaps two channels' memories instead of renumbering the codeplug", async () => {

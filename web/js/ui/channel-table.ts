@@ -1674,9 +1674,11 @@ export function createChannelTable(ctx: UiContext) {
   // as a cut does there, and returns whether it did.
   function refuseUndeletableRemoval(rows: readonly ChannelRow[], verb: string): boolean {
     const undeletable = new Set(state.radioMetadata.columns.Location?.undeletable ?? []);
+    // parsedLocation, not Number(): a surplus row's blank Location is no
+    // memory at all, where Number("") would read it as memory 0.
     const locked = rows
-      .map((row) => Number(row.Location))
-      .filter((location) => undeletable.has(location));
+      .map(parsedLocation)
+      .filter((location): location is number => location !== null && undeletable.has(location));
     if (locked.length === 0) {
       return false;
     }
