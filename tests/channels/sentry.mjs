@@ -643,6 +643,48 @@ test("a buffered metric keeps the context it was recorded with", async () => {
   resetSentryForTests();
 });
 
+test("a metric buffered before any radio was chosen gains none at drain", async () => {
+  resetSentryForTests();
+  const sdk = makeSdk();
+  let release;
+  const pending = new Promise((resolve) => {
+    release = resolve;
+  });
+  const started = initSentry(makeWindow(), {
+    loadSdk: async () => {
+      await pending;
+      return sdk;
+    },
+  });
+
+  // The usual startup: no radio when app_start is recorded, so the context
+  // carries no radio keys at all, and the cookie restores one before the SDK
+  // lands. A key the snapshot lacks is not one it overrides, so merging the
+  // drain-time context underneath it again would add the restored radio.
+  setContextProvider(() => ({ browser: "chrome" }));
+  captureMetric("flow.completed", {
+    type: "count",
+    value: 1,
+    attributes: { flow: "app_start", outcome: "succeeded" },
+  });
+  setContextProvider(() => ({
+    browser: "firefox",
+    radio: "Yaesu FT-60",
+    radio_module: "ft60",
+    radio_class: "FT60Radio",
+  }));
+
+  release();
+  await started;
+  assert.equal(sdk.recorded.length, 1);
+  const { attributes } = sdk.recorded[0];
+  assert.equal(attributes.browser, "chrome");
+  for (const key of ["radio", "radio_module", "radio_class"]) {
+    assert.equal(key in attributes, false, `${key} was added at drain: ${attributes[key]}`);
+  }
+  resetSentryForTests();
+});
+
 test("this module never sets a scope attribute, which would bypass the allowlist", () => {
   // beforeSendMetric runs before the SDK serializes a metric, and serialization
   // then merges the current and isolation scopes' attributes underneath the
