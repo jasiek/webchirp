@@ -101,6 +101,10 @@ test("/locator matches exactly at 6 characters, and not at 2 or 5", async () => 
 test("records carry the fields, types and units rsgbToRepeaterRecord reads", async () => {
   const records = await allRecords();
   assert.ok(records.length > 1000, `only ${records.length} records in /all`);
+  // parseRsgbPayload() has already refused a record without an id; the dedup
+  // also needs each one to name a single station.
+  const ids = new Set(records.map((record) => record.id));
+  assert.equal(ids.size, records.length, "two records share an id, which dedupeRsgbRecords() would fold into one");
 
   for (const record of records) {
     const where = `record ${record.id} (${record.repeater})`;

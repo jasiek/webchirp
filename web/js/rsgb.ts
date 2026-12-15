@@ -267,6 +267,10 @@ export function rsgbLocatorUrl(locator: string, baseUrl: string = RSGB_API_BASE)
 // A lookup that matched nothing is HTTP 200 with {"data":null}, so the payload
 // is what decides, not the status. A non-200 is still a real transport failure.
 // payload is the API's JSON, whatever shape it arrived in.
+//
+// Every record must carry a positive integer id: dedupeRsgbRecords() keys on it
+// alone. A record without one fails the whole response rather than being
+// dropped or keyed some other way, for the reason a stalled square does.
 export function parseRsgbPayload(payload: { data?: unknown } | null | undefined): RsgbRecord[] {
   const data = payload?.data;
   if (data === null || data === undefined) {
@@ -275,7 +279,13 @@ export function parseRsgbPayload(payload: { data?: unknown } | null | undefined)
   if (!Array.isArray(data)) {
     throw new Error("RSGB response had a non-array data field.");
   }
-  return data;
+  data.forEach((record: unknown, index: number) => {
+    const id = (record as { id?: unknown } | null)?.id;
+    if (typeof record !== "object" || record === null || !Number.isSafeInteger(id) || Number(id) <= 0) {
+      throw new Error(`RSGB response record ${index} has no positive integer id (got ${JSON.stringify(id)}).`);
+    }
+  });
+  return data as RsgbRecord[];
 }
 
 // Fan out over the squares in parallel and return every record they hold.
@@ -295,7 +305,8 @@ export function parseRsgbPayload(payload: { data?: unknown } | null | undefined)
  * status, locator, callsign, ...), read field by field as the API spells it.
  */
 export interface RsgbRecord {
-  id?: unknown;
+  /** Unique across the directory; parseRsgbPayload() refuses a record without one. */
+  id: number;
   repeater?: unknown;
   band?: unknown;
   /** Output and input frequencies, in hertz. */
@@ -361,19 +372,16 @@ export async function fetchRsgbRecords({
   return results.flat();
 }
 
-// `id` is the directory's only unique key. The fallback key matters for the one
-// group that repeats a callsign, band and frequency; a callsign alone is not
-// unique, since one holder legitimately runs several ports (GB7BSK is packet on
-// 4 m, 2 m and 70 cm).
+// Neighbouring squares can return the same station, so the merged fan-out is
+// deduplicated by `id`, the directory's only unique key. Nothing else is: one
+// holder runs several ports under one callsign (GB7BSK is packet on 4 m, 2 m
+// and 70 cm), and a few distinct records share callsign, band and both
+// frequencies.
 export function dedupeRsgbRecords(records: readonly RsgbRecord[] | null | undefined): RsgbRecord[] {
-  const seen = new Map<string, RsgbRecord>();
+  const seen = new Map<number, RsgbRecord>();
   for (const record of records || []) {
-    const id = Number(record?.id);
-    const key = Number.isFinite(id)
-      ? `id:${id}`
-      : `k:${record?.repeater}|${record?.band}|${record?.tx}|${record?.rx}`;
-    if (!seen.has(key)) {
-      seen.set(key, record);
+    if (!seen.has(record.id)) {
+      seen.set(record.id, record);
     }
   }
   return Array.from(seen.values());
@@ -575,7 +583,6 @@ export function rsgbToRepeaterRecord(entry: RsgbEntry | RsgbRecord): RepeaterRec
   const positioned = Number.isFinite(latitude) && Number.isFinite(longitude);
   const distanceKm = isEntry ? Number((entry as RsgbEntry).distanceKm) : Number.NaN;
   const status = String(record?.status || "").trim();
-  const id = record?.id;
   return {
     name: String(record?.repeater || "").trim(),
     outputHz,
@@ -595,7 +602,7 @@ export function rsgbToRepeaterRecord(entry: RsgbEntry | RsgbRecord): RepeaterRec
     remarks: status.toUpperCase() === "OPERATIONAL" ? "" : status,
     link: "",
     source: "rsgb",
-    sourceId: id === null || id === undefined ? "" : String(id),
+    sourceId: String(record.id),
     raw: record,
   };
 }
