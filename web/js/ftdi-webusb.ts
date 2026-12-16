@@ -496,16 +496,7 @@ export class FtdiSerialPort extends WebUsbTransport implements SerialTransport {
   async close() {
     this._unwatchDisconnect();
     this._closed = true;
-    try {
-      await this.device.releaseInterface(this._interfaceNumber);
-    } catch {
-      // Interface may already be released or the device gone.
-    }
-    try {
-      await this.device.close();
-    } catch {
-      // Ignore close errors.
-    }
+    await this._releaseDevice();
     // A closed port has no streams, as on Web Serial.
     this.readable = null;
     this.writable = null;
