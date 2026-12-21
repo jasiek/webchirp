@@ -1561,9 +1561,30 @@ export function createChannelTable(ctx: UiContext) {
     return replaced;
   }
 
+  // How many channels the radio holds when there is no room for another, or
+  // null while there is. Each row needs one memory, including a row still
+  // waiting for its own, which reconcileLocations() serves before a new one;
+  // an untouched claim stands for an empty memory, so it takes none.
+  function fullCodeplugCapacity(): number | null {
+    if (!state.currentHeaders.includes("Location")) {
+      return null;
+    }
+    const { lo, hi } = locationBounds();
+    const capacity = hi - lo + 1;
+    const rows = state.currentRows.filter((row) => !isUntouchedClaim(row)).length;
+    return rows >= capacity ? capacity : null;
+  }
+
   function insertNewChannelRow() {
     if (!state.currentHeaders.length) {
       log.setStatus("No channel schema loaded yet.");
+      return;
+    }
+    const capacity = fullCodeplugCapacity();
+    if (capacity !== null) {
+      log.setStatus(
+        `No free memory: this radio holds ${capacity} channel(s). Remove one before inserting another.`,
+      );
       return;
     }
 
@@ -1585,7 +1606,7 @@ export function createChannelTable(ctx: UiContext) {
 
     selectRowsByIdentity([inserted]);
     render();
-    log.setStatus(`Inserted new channel at memory ${inserted.Location || "(none free)"}.`);
+    log.setStatus(`Inserted new channel at memory ${inserted.Location}.`);
   }
 
   function insertRowsAtSelectionOrEnd(rowsToInsert: ChannelRow[], label: string): boolean {

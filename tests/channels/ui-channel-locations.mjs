@@ -265,6 +265,42 @@ test("insert on a 1-based radio never allocates memory 0", async () => {
   assert.deepEqual(tableNames(document), ["Alpha", "", "Bravo"]);
 });
 
+test("insert into a full codeplug adds no channel and says why", async () => {
+  // Issue #433: every Insert past the last memory added a row with a blank
+  // Location, which no edit could make valid and which blocked the upload.
+  const { document } = await bootWithRows(
+    [
+      { Location: "1", Name: "Alpha", Frequency: "146.520000" },
+      { Location: "2", Name: "Bravo", Frequency: "146.940000" },
+    ],
+    { min: 1, max: 3 },
+  );
+  click(document, "#channel-insert");
+  await flushMicrotasks();
+  assert.deepEqual(tableLocations(document), ["1", "2", "3"], "the last free memory is still usable");
+
+  // With a channel selected (the one just inserted) and with none.
+  for (const selected of [true, false]) {
+    if (!selected) {
+      clickLocationButton(document, 2);
+    }
+    assert.equal(selectedNames(document).length, selected ? 1 : 0);
+    click(document, "#channel-insert");
+    await flushMicrotasks();
+    assert.deepEqual(tableLocations(document), ["1", "2", "3"]);
+    assert.match(document.querySelector("#debug-output").value, /No free memory: this radio holds 3 channel/);
+  }
+
+  // Removing a channel makes room again.
+  clickLocationButton(document, 0);
+  click(document, "#channel-remove");
+  await flushMicrotasks();
+  click(document, "#channel-insert");
+  await flushMicrotasks();
+  assert.deepEqual(tableLocations(document), ["1", "2", "3"]);
+  assert.deepEqual(tableNames(document), ["", "Bravo", ""]);
+});
+
 test("removing a channel frees its memory and moves no other channel", async () => {
   const { document } = await bootWithRows(SPARSE_ROWS);
   clickLocationButton(document, 1);
