@@ -1566,9 +1566,6 @@ export function createChannelTable(ctx: UiContext) {
   // waiting for its own, which reconcileLocations() serves before a new one;
   // an untouched claim stands for an empty memory, so it takes none.
   function fullCodeplugCapacity(): number | null {
-    if (!state.currentHeaders.includes("Location")) {
-      return null;
-    }
     const { lo, hi } = locationBounds();
     const capacity = hi - lo + 1;
     const rows = state.currentRows.filter((row) => !isUntouchedClaim(row)).length;
@@ -1582,9 +1579,11 @@ export function createChannelTable(ctx: UiContext) {
     }
     const capacity = fullCodeplugCapacity();
     if (capacity !== null) {
-      log.setStatus(
+      // A notice, not a status line: the grid does not change, and the panel
+      // a status goes to is collapsed by default.
+      log.reportActionRejected("Insert channel", new Error(
         `No free memory: this radio holds ${capacity} channel(s). Remove one before inserting another.`,
-      );
+      ));
       return;
     }
 
