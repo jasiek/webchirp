@@ -288,7 +288,12 @@ test("insert into a full codeplug adds no channel and says why", async () => {
     click(document, "#channel-insert");
     await flushMicrotasks();
     assert.deepEqual(tableLocations(document), ["1", "2", "3"]);
-    assert.match(document.querySelector("#debug-output").value, /No free memory: this radio holds 3 channel/);
+    // Said where the user can see it: Debug Output is collapsed by default.
+    const notice = document.querySelector("#notice-modal");
+    assert.equal(notice.classList.contains("hidden"), false);
+    assert.match(document.querySelector("#notice-message").textContent, /No free memory: this radio holds 3 channel/);
+    click(document, "#notice-dismiss");
+    assert.equal(notice.classList.contains("hidden"), true);
   }
 
   // Removing a channel makes room again.
