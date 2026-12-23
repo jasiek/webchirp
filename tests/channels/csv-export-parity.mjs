@@ -58,7 +58,11 @@ def _reference_csv_export(image_b64):
                 csv_radio, rf, mem, mem_cls=chirp_common.Memory
             )
         except import_logic.ImportError:
-            pass  # CHIRP logs and exports the memory unconverted.
+            # CHIRP logs and exports the memory unconverted. A refused
+            # DVMemory then comes out in DVMemory.to_csv()'s 18-field layout,
+            # which webchirp does not copy (issue #358): an image holding one
+            # differs from this reference on that line.
+            pass
         csv_radio.set_memory(mem)
     return csv_radio.as_string()
 `;
@@ -278,6 +282,33 @@ test("a DV row keeps the documented column layout", async () => {
   assert.equal(row.RxDtcsCode, "023");
   assert.equal(row.TStep, "5.00");
   assert.equal(row.Power, "5.0W");
+});
+
+// Issue #358: a DV channel import_mem() refuses (no frequency, a tone outside
+// CHIRP's list) is exported unconverted. Left a DVMemory, it went through
+// DVMemory.to_csv() and came out as an 18-field line under the 21-column
+// header, which no CSV import accepts.
+test("a DV channel the CSV driver refuses keeps the documented column layout", async () => {
+  const harness = await sharedHarness();
+  const rows = [
+    ["1", "NOFREQ", "0.000000", "", "0.000000", "", "88.5", "88.5", "023", "NN", "023", "Tone->Tone", "DV", "5.00", "", "5.0W", "", "", "", "", ""],
+    ["2", "ODDTONE", "145.500000", "", "0.600000", "Tone", "89.0", "89.0", "023", "NN", "023", "Tone->Tone", "DV", "5.00", "", "5.0W", "", "", "", "", ""],
+  ].map((values) => Object.fromEntries(CSV_HEADER_LINE.split(",").map((header, index) => [header, values[index]])));
+
+  const csvText = await harness.rpc("normalize_rows", { rows, session_id: "" });
+  const lines = csvText.split("\r\n").filter((line) => line);
+  assert.equal(lines[0], CSV_HEADER_LINE);
+  for (const line of lines.slice(1)) {
+    assert.equal(line.split(",").length, 21, `every exported line has 21 fields: ${line}`);
+  }
+
+  const parsed = await harness.rpc("parse_csv", { csv_text: csvText, session_id: "" });
+  assert.deepEqual(parsed.errors, []);
+  const tone = parsed.rows.find((row) => row.Name === "ODDTONE");
+  assert.ok(tone, JSON.stringify(parsed.rows));
+  assert.equal(tone.Mode, "DV");
+  assert.equal(tone.RxDtcsCode, "023");
+  assert.equal(tone.Power, "5.0W");
 });
 
 // A submodule bump that renames or drops an image would quietly stop covering
