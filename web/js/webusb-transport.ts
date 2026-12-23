@@ -4,7 +4,8 @@
 // web/js/cp2102-webusb.ts) extend it, and the CDC polyfill wrapper in
 // web/js/webusb-serial.ts does too. What differs per chip -- the protocol --
 // stays in the subclass; how a WebUSB port names its device, reports its ids
-// and reports its own loss is written once here.
+// and reports its own loss is written once here, and so is how a chip driver
+// gives its device back.
 import { errorFields } from "./error-details.ts";
 import {
   createUsbDeviceOpenFailedError,
@@ -149,6 +150,7 @@ export class WebUsbTransport {
   _usbEvents: EventTarget | null | undefined;
   _lossNotifier: DisconnectNotifier;
   _stopUsbWatch: (() => void) | null;
+  _claimedInterface: number | null;
 
   // usb is the event source WebUSB reports device loss on. It defaults to
   // navigator.usb, read when the port opens rather than here, so a port can be
@@ -162,6 +164,9 @@ export class WebUsbTransport {
     // name and hands it back as the payload's port.
     this._lossNotifier = createDisconnectNotifier(this as unknown as SerialTransport);
     this._stopUsbWatch = null;
+    // The interface _claimInterface() holds, so _releaseDevice() gives back
+    // exactly that and nothing it never claimed.
+    this._claimedInterface = null;
   }
 
   // Every WebUSB-backed port reports as "webusb", which is also the transport
@@ -231,6 +236,11 @@ export class WebUsbTransport {
   // one this app's drivers are answerable for. Failures that already carry a
   // name, the busy-interface error and the browser's disconnect, pass through
   // as they are.
+  //
+  // The device is open by then, so a failure gives it back, claimed interface
+  // and all, before it propagates. A port that kept it would fail every retry
+  // at the open or the claim, naming the wrong problem, and nothing else would
+  // give it back: the loopback page closes only a port that opened.
   /**
    * @param setup The driver's setup sequence; its value is returned.
    */
@@ -238,7 +248,27 @@ export class WebUsbTransport {
     try {
       return await setup();
     } catch (error) {
+      await this._releaseDevice();
       throw nameUsbChipSetupFailure(error);
+    }
+  }
+
+  // Give the device back, best effort: release the interface if one is
+  // claimed, then close the device. Shared by a failed setup and close().
+  async _releaseDevice(): Promise<void> {
+    const claimed = this._claimedInterface;
+    this._claimedInterface = null;
+    if (claimed !== null) {
+      try {
+        await this.device.releaseInterface(claimed);
+      } catch {
+        // Interface may already be released or the device gone.
+      }
+    }
+    try {
+      await this.device.close();
+    } catch {
+      // Ignore close errors.
     }
   }
 
@@ -280,6 +310,7 @@ export class WebUsbTransport {
         `${chip}: could not claim USB interface ${interfaceNumber}: ${message || error}`,
       );
     }
+    this._claimedInterface = interfaceNumber;
   }
 
   // Contract: register a loss callback, get its unsubscribe back.

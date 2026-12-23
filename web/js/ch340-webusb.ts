@@ -361,8 +361,8 @@ export class Ch340SerialPort extends WebUsbTransport implements SerialTransport 
       this.version = await this._readVersion();
       if (this.version < LCR_MIN_VERSION && framingLabel(framing) !== "8N1") {
         // The bridge never asks this (capabilities say 8N1 only once the version
-        // is known); a direct caller gets the device back and the reason.
-        await this.close();
+        // is known); a direct caller gets the reason, and _setUpChip() gives
+        // the device back.
         throw new Error(
           `CH340: chip version 0x${this.version.toString(16)} runs at 8N1 only `
           + `(asked for ${framingLabel(framing)}): it keeps framing in registers `
@@ -516,16 +516,7 @@ export class Ch340SerialPort extends WebUsbTransport implements SerialTransport 
   async close() {
     this._unwatchDisconnect();
     this._closed = true;
-    try {
-      await this.device.releaseInterface(this._interfaceNumber);
-    } catch {
-      // Interface may already be released or the device gone.
-    }
-    try {
-      await this.device.close();
-    } catch {
-      // Ignore close errors.
-    }
+    await this._releaseDevice();
     // A closed port has no streams, as on Web Serial.
     this.readable = null;
     this.writable = null;
