@@ -703,10 +703,11 @@ const METRIC_EMITTERS: Readonly<Record<MetricRecord["type"], (
   distribution: (metrics, name, value, options) => metrics.distribution(name, value, options),
 });
 
-// Hand one metric to the SDK with its attributes filtered. Context from the UI
-// is merged underneath the caller's, so an attribute set explicitly at the call
-// site still wins -- the same precedence beforeSend gives tags. Like
-// sendCapture(), it is handed the SDK its caller checked for.
+// Hand one metric to the SDK with its attributes filtered. The attributes
+// already carry the UI's context, merged once by captureMetric() when the
+// metric was recorded; reading it again here would add whatever a buffered
+// metric's snapshot lacked from the moment it drained. Like sendCapture(), it
+// is handed the SDK its caller checked for.
 function sendMetric(
   client: SentrySdk,
   name: string,
@@ -720,7 +721,7 @@ function sendMetric(
   }
   emit(client.metrics, String(name), Number(value), {
     unit,
-    attributes: scrubMetricAttributes({ ...safeContext(), ...attributes }),
+    attributes: scrubMetricAttributes(attributes),
   });
 }
 
@@ -733,23 +734,22 @@ function sendMetric(
 // telemetry must not be able to fail the operation it is reporting on.
 export function captureMetric(name: string, metric: Partial<MetricRecord> = {}): boolean {
   try {
+    // Context from the UI is merged underneath the caller's attributes, so one
+    // set explicitly at the call site still wins -- the same precedence
+    // beforeSend gives tags. It is read here, once, for a metric sent now and a
+    // buffered one alike: a buffered metric describes the moment it was
+    // recorded, and the SDK's load overlaps app startup -- long enough for a
+    // radio to be selected or restored in between, which would otherwise
+    // attribute an app_start or runtime metric to a radio that had nothing to
+    // do with it. sendMetric() therefore never reads the context itself.
+    const recorded = { ...metric, attributes: { ...safeContext(), ...metric.attributes } };
     if (!sdk) {
       if (pendingMetrics.length < MAX_PENDING) {
-        // The context is snapshotted here rather than read at drain time. A
-        // buffered metric describes the moment it was recorded, and the SDK's
-        // load overlaps app startup -- long enough for a radio to be selected
-        // or restored in between, which would otherwise attribute an app_start
-        // or runtime metric to a radio that had nothing to do with it. The
-        // snapshot wins on drain because sendMetric() merges context underneath
-        // the metric's own attributes.
-        pendingMetrics.push([
-          name,
-          { ...metric, attributes: { ...safeContext(), ...metric.attributes } },
-        ]);
+        pendingMetrics.push([name, recorded]);
       }
       return false;
     }
-    sendMetric(sdk, name, metric);
+    sendMetric(sdk, name, recorded);
     return true;
   } catch {
     return false;
