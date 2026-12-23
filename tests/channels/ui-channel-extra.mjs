@@ -419,6 +419,33 @@ test("an out-of-range value is reported and blocks the save", async () => {
   );
 });
 
+test("a read-only extra the driver reports out of range does not block saving the others", async () => {
+  // Issue #370: the save validated every field before skipping the immutable
+  // ones, so a disabled field the user cannot change -- unset, or outside its
+  // own bounds -- refused the edit to every other field.
+  const { document, rows } = await boot({
+    getChannelExtra: async () => ({
+      available: true,
+      message: "",
+      fields: [
+        EXTRA_FIELDS[0],
+        { name: "voxunset", label: "VOX delay", type: "integer", min: 0, max: 5, mutable: false, current: null },
+        { name: "voxlevel", label: "VOX level", type: "integer", min: 0, max: 5, mutable: false, current: 9 },
+      ],
+    }),
+  });
+  await openExtraModal(document, 0);
+  assert.equal(controlFor(document, "voxlevel").disabled, true);
+  controlFor(document, "bcl").checked = true;
+  await submitModal(document);
+
+  assert.equal(modalIsOpen(document), false, "the save went through");
+  assert.equal(document.querySelector("#channel-extra-grid .is-invalid"), null, "no read-only field is flagged");
+  assert.equal(rows()[0].__extra.bcl, true);
+  assert.equal("voxunset" in rows()[0].__extra, false);
+  assert.equal("voxlevel" in rows()[0].__extra, false);
+});
+
 test("a driver with nothing to offer says so instead of showing an empty form", async () => {
   const { document } = await boot({
     getChannelExtra: async () => ({
