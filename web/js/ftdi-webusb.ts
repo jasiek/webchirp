@@ -412,6 +412,9 @@ export class FtdiSerialPort extends WebUsbTransport implements SerialTransport {
       }
     };
     this.readable = new ReadableStream({
+      start: (controller) => {
+        this._readController = controller;
+      },
       // CRITICAL: pull must not resolve until it has enqueued payload. The
       // FTDI chip completes a bulk IN transfer with a 2-byte status header
       // (and usually nothing else) every latency-timer tick; per the Streams
@@ -436,6 +439,11 @@ export class FtdiSerialPort extends WebUsbTransport implements SerialTransport {
               return;
             }
             const result = await transfer;
+            if (isClosed()) {
+              // close() has ended the stream; whatever this transfer brought,
+              // a stall included, must not reach the closing device.
+              return;
+            }
             if (result.status === "stall") {
               // A stalled IN endpoint returns "stall" forever until the halt
               // is cleared; without this the read path goes permanently silent.
@@ -496,6 +504,7 @@ export class FtdiSerialPort extends WebUsbTransport implements SerialTransport {
   async close() {
     this._unwatchDisconnect();
     this._closed = true;
+    this._endPendingRead();
     try {
       await this.device.releaseInterface(this._interfaceNumber);
     } catch {
