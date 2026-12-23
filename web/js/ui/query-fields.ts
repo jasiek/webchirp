@@ -55,7 +55,11 @@ export interface QueryField {
   value: () => unknown;
   input?: HTMLInputElement;
   tailNodes?: Node[];
-  /** Releases what the field holds outside its own nodes; called before a rebuild. */
+  /**
+   * Releases what the field holds outside its own nodes: a widget, a timer,
+   * an observer. Called when the modal closes and again before the rebuild
+   * that replaces the field, so a second call does nothing.
+   */
   dispose?: () => void;
   /** Set by a field every directory request has to wait for (the bot check). */
   gate?: QueryGate;
@@ -475,6 +479,11 @@ export function createPositionField(
   // exactly the reason it is to value(), so the preview never shows a spot the
   // query would refuse to use.
   function renderPreview() {
+    // A disposed field's form is closed or replaced: a redraw now would
+    // fetch tiles for a map nobody can see.
+    if (disposed) {
+      return;
+    }
     // The container, not the canvas: renderStaticMap pins the canvas to a
     // pixel width, so measuring the canvas would only ever read back the width
     // of the previous render and a resized card could never be caught up with.
@@ -506,6 +515,8 @@ export function createPositionField(
   }
 
   let previewTimer = 0;
+  // Set by dispose(): the field is never drawn again.
+  let disposed = false;
   // Width of the last render, so a resize can tell a card that actually
   // changed shape from one that merely reflowed.
   let lastPreviewWidth = 0;
@@ -606,7 +617,7 @@ export function createPositionField(
     // under it would refetch the tile grid dozens of times across one gesture
     // and yank the map out from under the pointer. The drag redraws itself,
     // when it rebases and when it ends; a pinch, when it ends.
-    if (drag || pinch) {
+    if (drag || pinch || disposed) {
       return;
     }
     if (previewTimer) {
@@ -937,13 +948,14 @@ export function createPositionField(
   // Redrawing on a real width change keeps the position under the dot.
   // Guarded: the headless tests' DOM has no ResizeObserver, and a preview that
   // never notices a resize is still a correct preview.
-  if (typeof ResizeObserver === "function") {
-    new ResizeObserver(() => {
+  const resizeObserver = typeof ResizeObserver === "function"
+    ? new ResizeObserver(() => {
       if (preview.clientWidth && preview.clientWidth !== lastPreviewWidth) {
         schedulePreview();
       }
-    }).observe(preview);
-  }
+    })
+    : null;
+  resizeObserver?.observe(preview);
 
   // Seed the locator from whatever coordinates the field opened with. The
   // preview is only put into its empty/filled state here, not drawn: the modal
@@ -1021,6 +1033,14 @@ export function createPositionField(
     value: () => currentPosition(),
     setPosition: applyPosition,
     geolocateButton,
+    // The modal closed or replaced this form. A redraw still waiting on the
+    // debounce, or one a resize would ask for, would only fetch tiles for a
+    // hidden or detached map.
+    dispose: () => {
+      disposed = true;
+      cancelScheduledPreview();
+      resizeObserver?.disconnect();
+    },
   };
 }
 
