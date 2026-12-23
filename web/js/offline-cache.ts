@@ -292,7 +292,7 @@ export interface OfflineCache {
   pageSource(clientId: string): PageSource | null;
   /** Cache the deployed build if it is not the current one; never throws. */
   sync(): Promise<OfflineState>;
-  /** The build served offline, if any. */
+  /** The build served offline, if any; never throws: an unreadable state is none. */
   state(): Promise<OfflineState>;
 }
 
@@ -335,10 +335,13 @@ export function createOfflineCache(env: OfflineEnv): OfflineCache {
   }
 
   // The state as stored, read once and then kept; a worker restarted by the
-  // browser starts with nothing in memory and reads it again.
+  // browser starts with nothing in memory and reads it again. A read that
+  // fails -- Cache Storage can reject with UnknownError -- is not kept, so the
+  // next caller reads again rather than inheriting the rejection for the
+  // worker's lifetime.
   function state(): Promise<OfflineState> {
     if (!statePromise) {
-      statePromise = (async () => {
+      const reading = (async () => {
         const stored = await (await env.caches.open(STATE_CACHE_NAME)).match(stateKey);
         if (!stored) {
           return EMPTY_STATE;
@@ -347,8 +350,26 @@ export function createOfflineCache(env: OfflineEnv): OfflineCache {
         const parsed = await stored.json().catch(() => null) as OfflineState | null;
         return parsed && "current" in parsed ? parsed : EMPTY_STATE;
       })();
+      statePromise = reading;
+      // Registered before any caller's, so the next one already reads afresh.
+      reading.catch(() => {
+        if (statePromise === reading) {
+          statePromise = null;
+        }
+      });
     }
     return statePromise;
+  }
+
+  // The state for routing a request or telling a page what is cached, where
+  // an unreadable one counts as none: the request goes to the network as on a
+  // first visit, instead of failing while the network is fine, and the page
+  // still hears how it was loaded. Never for deciding what to cache or prune --
+  // syncOnce reads state() itself, because taking an unreadable state for
+  // none there would commit a build with no previous one and delete the
+  // cached build.
+  function stateOrEmpty(): Promise<OfflineState> {
+    return state().catch(() => EMPTY_STATE);
   }
 
   async function writeState(next: OfflineState): Promise<void> {
@@ -499,7 +520,7 @@ export function createOfflineCache(env: OfflineEnv): OfflineCache {
             message: String(errorFields(error).message ?? error),
             reason: offlineFailureReason(error),
           });
-          return state();
+          return stateOrEmpty();
         })
         .finally(() => {
           syncing = null;
@@ -557,7 +578,7 @@ export function createOfflineCache(env: OfflineEnv): OfflineCache {
   // app was used online in between.
   async function cacheFirstCdn(request: Request, url: URL, waitUntil: RespondOptions["waitUntil"]): Promise<Response> {
     const pinned = PINNED_CDN_PATH.test(url.pathname);
-    const { current } = await state();
+    const { current } = await stateOrEmpty();
     const currentCache = pinned && current ? await env.caches.open(buildCacheName(current.buildHash)) : null;
     const keep = (cache: Cache, response: Response) => {
       waitUntil?.(cache.put(request.url, response).catch(() => {}));
@@ -587,7 +608,7 @@ export function createOfflineCache(env: OfflineEnv): OfflineCache {
         recordPageSource(clientId, source);
       }
     };
-    const { current } = await state();
+    const { current } = await stateOrEmpty();
     const keys = navigate ? pageKeys(url) : [url.href];
     const key = keys.find((candidate) => current?.mutableUrls.includes(candidate));
     if (current && key) {
@@ -617,5 +638,5 @@ export function createOfflineCache(env: OfflineEnv): OfflineCache {
     return url.origin === cdnOrigin ? cacheFirstCdn(request, url, waitUntil) : null;
   }
 
-  return { respond, pageSource, sync, state };
+  return { respond, pageSource, sync, state: stateOrEmpty };
 }
