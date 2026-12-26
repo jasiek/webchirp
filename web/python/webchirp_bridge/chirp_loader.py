@@ -198,6 +198,27 @@ def _registered_radios(loaded_modules: set[str]) -> list[dict[str, Any]]:
             entry["variant"] = variant
         if len(aliases) > 1:
             entry["aliases"] = aliases
+
+        # @directory.model_compat populates directory.MODEL_COMPAT only once
+        # each driver imports. Record previous vendor/model identities on the
+        # catalog entry so pre-import metadata matching can resolve renamed
+        # drivers directly without an all-drivers sweep.
+        target_identity = (str(vendor), str(model), variant)
+        compat = []
+        for old_ident, new_ident in directory.MODEL_COMPAT.items():
+            if tuple(str(part or "") for part in new_ident) != target_identity:
+                continue
+            compat_entry: dict[str, Any] = {
+                "vendor": str(old_ident[0]),
+                "model": str(old_ident[1]),
+            }
+            if len(old_ident) >= 3:
+                compat_entry["variant"] = str(old_ident[2])
+            if compat_entry not in compat:
+                compat.append(compat_entry)
+        if compat:
+            compat.sort(key=lambda c: (c["vendor"], c["model"], c.get("variant", "")))
+            entry["compat"] = compat
         radios.append(entry)
 
     radios.sort(key=lambda r: (r["vendor"], r["model"], r["className"]))

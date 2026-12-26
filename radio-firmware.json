@@ -1,16 +1,6 @@
 {
   "documentation": "Whether each radio's firmware can be updated, and where the firmware lives. Hand-maintained: no CHIRP driver knows this, so it cannot be generated like radio-catalog.json or radio-features.json. A models entry (keyed vendor|model, exactly as the catalog spells it) overrides its vendors entry. status is one of official, service, community, none, unknown; unknown renders nothing. scripts/build-model-pages.ts turns these into page copy.",
   "vendors": {
-    "AOR": {
-      "status": "none",
-      "url": "https://www.aorusa.com/support/firmware.html",
-      "note": "Its firmware downloads cover only the AR-DV1 and AR-DV10."
-    },
-    "ARRL": {
-      "status": "unknown",
-      "url": null,
-      "note": ""
-    },
     "Abbree": {
       "status": "unknown",
       "url": null,
@@ -21,20 +11,35 @@
       "url": "https://alinco.com/download-archive/",
       "note": "It publishes firmware for a few models only; the rest list clone software and manuals."
     },
-    "AnyTone": {
-      "status": "official",
-      "url": "https://www.anytone.net/download",
-      "note": "Its DMR and CB sets have firmware; the analog models list programming software only."
+    "Ansoko": {
+      "status": "unknown",
+      "url": null,
+      "note": ""
     },
     "Anysecu": {
       "status": "unknown",
       "url": null,
       "note": ""
     },
-    "BTECH": {
+    "AnyTone": {
+      "status": "official",
+      "url": "https://www.anytone.net/download",
+      "note": "Its DMR and CB sets have firmware; the analog models list programming software only."
+    },
+    "AOR": {
       "status": "none",
-      "url": "https://baofengtech.com/software/",
-      "note": "Its firmware downloads cover the DMR and PRO-series radios; the analog FRS, GMRS, MURS and UV sets get CPS only."
+      "url": "https://www.aorusa.com/support/firmware.html",
+      "note": "Its firmware downloads cover only the AR-DV1 and AR-DV10."
+    },
+    "Arcshell": {
+      "status": "unknown",
+      "url": null,
+      "note": ""
+    },
+    "ARRL": {
+      "status": "unknown",
+      "url": null,
+      "note": ""
     },
     "Bajeton": {
       "status": "unknown",
@@ -66,10 +71,10 @@
       "url": "https://support.bridgecomsystems.com/product-support",
       "note": "Its BCM-220 support page carries the spec sheet and manuals only; its firmware downloads cover the Maverick and the AnyTone radios it resells."
     },
-    "CRT": {
+    "BTECH": {
       "status": "none",
-      "url": null,
-      "note": "crtfrance.com has no downloads section at all."
+      "url": "https://baofengtech.com/software/",
+      "note": "Its firmware downloads cover the DMR and PRO-series radios; the analog FRS, GMRS, MURS and UV sets get CPS only."
     },
     "Cignus": {
       "status": "unknown",
@@ -80,6 +85,11 @@
       "status": "unknown",
       "url": null,
       "note": ""
+    },
+    "CRT": {
+      "status": "none",
+      "url": null,
+      "note": "crtfrance.com has no downloads section at all."
     },
     "Explorer": {
       "status": "unknown",
@@ -96,10 +106,20 @@
       "url": null,
       "note": ""
     },
+    "Greaval": {
+      "status": "unknown",
+      "url": null,
+      "note": ""
+    },
     "HamGeek": {
       "status": "none",
       "url": "https://www.hgeek.com/blogs/download/tagged/firmware",
       "note": "Its download area has firmware for other products, but none for this one."
+    },
+    "Hesenate": {
+      "status": "unknown",
+      "url": null,
+      "note": ""
     },
     "Hiroyasu": {
       "status": "unknown",
@@ -121,11 +141,6 @@
       "url": null,
       "note": ""
     },
-    "JJCC": {
-      "status": "unknown",
-      "url": null,
-      "note": ""
-    },
     "Jetstream": {
       "status": "none",
       "url": null,
@@ -135,6 +150,21 @@
       "status": "unknown",
       "url": null,
       "note": ""
+    },
+    "JJCC": {
+      "status": "unknown",
+      "url": null,
+      "note": ""
+    },
+    "Juentai": {
+      "status": "unknown",
+      "url": null,
+      "note": ""
+    },
+    "Kenwood": {
+      "status": "service",
+      "url": "https://www.kenwood.com/usa/Support/Land_Mobile_Radio/",
+      "note": "Its commercial firmware is not published for download."
     },
     "KSUN": {
       "status": "unknown",
@@ -146,16 +176,6 @@
       "url": null,
       "note": ""
     },
-    "Kenwood": {
-      "status": "service",
-      "url": "https://www.kenwood.com/usa/Support/Land_Mobile_Radio/",
-      "note": "Its commercial firmware is not published for download."
-    },
-    "LUITON": {
-      "status": "none",
-      "url": "https://www.luiton.com/category/contact-us/software-download/",
-      "note": "Its download page carries programming software and drivers only."
-    },
     "Lanchonlh": {
       "status": "none",
       "url": null,
@@ -166,15 +186,10 @@
       "url": null,
       "note": "The VV-898 family uses a one-time-programmable microcontroller."
     },
-    "MMLradio": {
-      "status": "unknown",
-      "url": null,
-      "note": ""
-    },
-    "MTC": {
-      "status": "unknown",
-      "url": null,
-      "note": ""
+    "LUITON": {
+      "status": "none",
+      "url": "https://www.luiton.com/category/contact-us/software-download/",
+      "note": "Its download page carries programming software and drivers only."
     },
     "Maverick": {
       "status": "unknown",
@@ -190,6 +205,26 @@
       "status": "none",
       "url": null,
       "note": "The DBR2500 is discontinued."
+    },
+    "MMLradio": {
+      "status": "unknown",
+      "url": null,
+      "note": ""
+    },
+    "MTC": {
+      "status": "unknown",
+      "url": null,
+      "note": ""
+    },
+    "OTGSTUFF": {
+      "status": "unknown",
+      "url": null,
+      "note": ""
+    },
+    "Plant-Tours": {
+      "status": "unknown",
+      "url": null,
+      "note": ""
     },
     "Polmar": {
       "status": "unknown",
@@ -211,20 +246,15 @@
       "url": null,
       "note": "A Q-MAC or Barrett representative supplies and fits the upgrade."
     },
-    "QYT": {
-      "status": "none",
-      "url": "https://www.qytradio.com/category/downloads/1",
-      "note": "Its download pages carry programming software and manuals only."
-    },
     "Quansheng": {
       "status": "official",
       "url": "https://en.qsfj.com/support/downloads",
       "note": "Each model's page carries its firmware, its CPS and the upgrade tool."
     },
-    "RT Systems": {
-      "status": "unknown",
-      "url": null,
-      "note": ""
+    "QYT": {
+      "status": "none",
+      "url": "https://www.qytradio.com/category/downloads/1",
+      "note": "Its download pages carry programming software and manuals only."
     },
     "Radioddity": {
       "status": "official",
@@ -240,6 +270,16 @@
       "status": "official",
       "url": "https://www.retevis.com/downloads/firmware",
       "note": "Its firmware list covers a subset of the range; many entry-level FRS and PMR models are not on it."
+    },
+    "Rocky Talkie": {
+      "status": "none",
+      "url": null,
+      "note": "Rocky Talkie radios do not offer user-installable firmware updates."
+    },
+    "RT Systems": {
+      "status": "unknown",
+      "url": null,
+      "note": ""
     },
     "Rugged": {
       "status": "service",
@@ -266,7 +306,27 @@
       "url": null,
       "note": ""
     },
+    "Surecom": {
+      "status": "unknown",
+      "url": null,
+      "note": ""
+    },
+    "Talkpod": {
+      "status": "official",
+      "url": "https://talkpodonline.com/pages/firmware-software",
+      "note": "It publishes versioned A36plus firmware and a bootloader utility."
+    },
     "TDXone": {
+      "status": "unknown",
+      "url": null,
+      "note": ""
+    },
+    "TechSide": {
+      "status": "unknown",
+      "url": null,
+      "note": ""
+    },
+    "Tenway": {
       "status": "unknown",
       "url": null,
       "note": ""
@@ -286,22 +346,17 @@
       "url": "https://www.tyt888.com/download.html",
       "note": "Only the current models have firmware; the legacy range lists software only."
     },
-    "Talkpod": {
-      "status": "official",
-      "url": "https://talkpodonline.com/pages/firmware-software",
-      "note": "It publishes versioned A36plus firmware and a bootloader utility."
-    },
     "WACCOM": {
       "status": "unknown",
       "url": null,
       "note": ""
     },
-    "WLN": {
+    "Weierwei": {
       "status": "unknown",
       "url": null,
       "note": ""
     },
-    "Weierwei": {
+    "WLN": {
       "status": "unknown",
       "url": null,
       "note": ""
@@ -343,6 +398,11 @@
       "url": "https://alinco.com/download-article/?post_id=9178",
       "note": "Alinco publishes a DJ-G7T/E/EG firmware updater; the radio is flashed in clone mode over an ERW-7 cable."
     },
+    "Anysecu|AC-580": {
+      "status": "none",
+      "url": null,
+      "note": "Identical to the Radioddity GS-5B, for which only programming software and manuals are published, no firmware."
+    },
     "AnyTone|5888UV": {
       "status": "none",
       "url": "https://www.anytone.net/download",
@@ -368,6 +428,11 @@
       "url": "https://www.anytone.net/download",
       "note": "AnyTone's download page lists programming software for this analog model, not firmware."
     },
+    "AnyTone|AT-5189": {
+      "status": "none",
+      "url": "https://www.anytone.net/download",
+      "note": "AnyTone's download page lists programming software for this analog model, not firmware."
+    },
     "AnyTone|OBLTR-8R": {
       "status": "unknown",
       "url": null,
@@ -377,16 +442,6 @@
       "status": "unknown",
       "url": null,
       "note": ""
-    },
-    "Anysecu|AC-580": {
-      "status": "none",
-      "url": null,
-      "note": "Identical to the Radioddity GS-5B, for which only programming software and manuals are published, no firmware."
-    },
-    "BTECH|UV-PRO": {
-      "status": "official",
-      "url": "https://baofengtech.com/uv-pro-firmware-changelog/",
-      "note": "BTECH publishes UV-PRO firmware release notes; the supported customer update path is the BTECH UV Programmer app."
     },
     "Baofeng|BF-F8HP-PRO": {
       "status": "official",
@@ -402,6 +457,16 @@
       "status": "official",
       "url": "https://www.baofengradio.com/pages/download",
       "note": "Baofeng's download area includes a UV-9G firmware update that enables transmit on channel 15."
+    },
+    "Boristone|BR-3": {
+      "status": "none",
+      "url": "https://boristone.m.icoc.me/col.jsp?id=109",
+      "note": "Boristone's download page lists programming software for the BR-3 and its 7RL version, not firmware."
+    },
+    "BTECH|UV-PRO": {
+      "status": "official",
+      "url": "https://baofengtech.com/uv-pro-firmware-changelog/",
+      "note": "BTECH publishes UV-PRO firmware release notes; the supported customer update path is the BTECH UV Programmer app."
     },
     "Icom|IC-7100": {
       "status": "official",
@@ -543,20 +608,15 @@
       "url": "https://www.kenwood.com/i/products/info/amateur/tmv71_d710_main_update_e.html",
       "note": "There are three updaters: main, panel and TNC."
     },
-    "Kenwood|TM-D710G": {
+    "Kenwood|TM-D710_CloneMode": {
       "status": "official",
-      "url": "https://www.kenwood.com/i/products/info/amateur/tmd710g_main_update_e.html",
-      "note": "There are two updaters: main and panel."
+      "url": "https://www.kenwood.com/i/products/info/amateur/tmv71_d710_main_update_e.html",
+      "note": "There are three updaters: main, panel and TNC."
     },
     "Kenwood|TM-D710G_CloneMode": {
       "status": "official",
       "url": "https://www.kenwood.com/i/products/info/amateur/tmd710g_main_update_e.html",
       "note": "There are two updaters: main and panel."
-    },
-    "Kenwood|TM-D710_CloneMode": {
-      "status": "official",
-      "url": "https://www.kenwood.com/i/products/info/amateur/tmv71_d710_main_update_e.html",
-      "note": "There are three updaters: main, panel and TNC."
     },
     "Kenwood|TM-D750": {
       "status": "official",
@@ -593,6 +653,11 @@
       "url": "https://www.kenwood.com/i/products/info/amateur/ts_480/firmware/pop_ts480_e.html",
       "note": "One updater covers the TS-480HX and TS-480SAT, over RS-232C."
     },
+    "Kenwood|TS-590S_CloneMode": {
+      "status": "official",
+      "url": "https://www.kenwood.com/i/products/info/amateur/ts_590/ts590_update_e.html",
+      "note": "The updater runs over USB or RS-232C."
+    },
     "Kenwood|TS-590S/SG_LiveMode": {
       "status": "official",
       "url": "https://www.kenwood.com/i/products/info/amateur/software_download.html",
@@ -601,11 +666,6 @@
     "Kenwood|TS-590SG_CloneMode": {
       "status": "official",
       "url": "https://www.kenwood.com/i/products/info/amateur/ts_590g/ts590g_update_e.html",
-      "note": "The updater runs over USB or RS-232C."
-    },
-    "Kenwood|TS-590S_CloneMode": {
-      "status": "official",
-      "url": "https://www.kenwood.com/i/products/info/amateur/ts_590/ts590_update_e.html",
       "note": "The updater runs over USB or RS-232C."
     },
     "Kenwood|TS-790E": {
@@ -617,6 +677,11 @@
       "status": "none",
       "url": null,
       "note": ""
+    },
+    "Lanchonlh|HG-UV98": {
+      "status": "community",
+      "url": "https://github.com/pwnj0hn/HG-UV98",
+      "note": "The repository collects the factory updaters and flashing notes."
     },
     "Quansheng|TG-UV2+": {
       "status": "unknown",
@@ -647,6 +712,16 @@
       "status": "unknown",
       "url": null,
       "note": ""
+    },
+    "Ruyage|UV58Plus": {
+      "status": "community",
+      "url": "https://github.com/OEFW-community/RT-890-custom-firmware",
+      "note": "The UV58Plus shares the Radtel RT-890 platform, which is what the project targets."
+    },
+    "Sainsonic|AP510": {
+      "status": "community",
+      "url": null,
+      "note": "Its designer releases the AVRT5 firmware, which the owner flashes with AVR serial tools."
     },
     "TYT|TH-350": {
       "status": "unknown",
@@ -868,6 +943,11 @@
       "url": "https://www.yaesu.com/product-detail.aspx?Model=FT-90R&CatName=Legacy",
       "note": ""
     },
+    "Yaesu|FT-991A": {
+      "status": "official",
+      "url": "https://www.yaesu.com/product-detail.aspx?Model=FT-991A&CatName=HF%20Transceivers/Amplifiers",
+      "note": "Main, DSP, TFT and C4FM firmware packages are on the FT-991A's Files tab at yaesu.com."
+    },
     "Yaesu|FT2D": {
       "status": "official",
       "url": "https://www.yaesu.com/product-detail.aspx?Model=FT2DR&CatName=Legacy",
@@ -883,7 +963,7 @@
       "url": "https://www.yaesu.com/product-detail.aspx?Model=FT5DR&CatName=VHF%2FUHF%20Handhelds",
       "note": "The file and its PC update tool are on the model's Files tab at yaesu.com."
     },
-    "Yaesu|FTM-150E": {
+    "Yaesu|FTM-150": {
       "status": "official",
       "url": "https://www.yaesu.com/product-detail.aspx?Model=FTM-150R&CatName=VHF/UHF%20Mobile%20Transceivers",
       "note": "One package covers the R and E versions; it is on the FTM-150R's Files tab at yaesu.com."
@@ -972,26 +1052,6 @@
       "status": "none",
       "url": "https://www.yaesu.com/product-detail.aspx?Model=VX-8R&CatName=Legacy",
       "note": ""
-    },
-    "Ruyage|UV58Plus": {
-      "status": "community",
-      "url": "https://github.com/OEFW-community/RT-890-custom-firmware",
-      "note": "The UV58Plus shares the Radtel RT-890 platform, which is what the project targets."
-    },
-    "Lanchonlh|HG-UV98": {
-      "status": "community",
-      "url": "https://github.com/pwnj0hn/HG-UV98",
-      "note": "The repository collects the factory updaters and flashing notes."
-    },
-    "Sainsonic|AP510": {
-      "status": "community",
-      "url": null,
-      "note": "Its designer releases the AVRT5 firmware, which the owner flashes with AVR serial tools."
-    },
-    "Boristone|BR-3": {
-      "status": "none",
-      "url": "https://boristone.m.icoc.me/col.jsp?id=109",
-      "note": "Boristone's download page lists programming software for the BR-3 and its 7RL version, not firmware."
     }
   }
 }

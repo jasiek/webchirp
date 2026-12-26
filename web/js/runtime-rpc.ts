@@ -59,6 +59,8 @@ export interface CatalogRadio {
   releaseLabel?: string;
   /** Rebadges of the same radio, searchable by their own names. */
   aliases?: {vendor: string, model: string, variant?: string}[];
+  /** Former vendor/model names from CHIRP @model_compat, for opening older images. */
+  compat?: {vendor: string, model: string, variant?: string}[];
 }
 
 /** A payload naming the radio session a call is for. */

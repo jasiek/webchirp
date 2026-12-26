@@ -162,13 +162,23 @@ def read_image_metadata_base64(image_b64: str) -> dict[str, Any]:
 
     vendor = str(metadata.get("vendor", "") or "")
     model = str(metadata.get("model", "") or "")
-    vendor, model = directory.MODEL_COMPAT.get((vendor, model), (vendor, model))
     variant = metadata.get("variant")
+    # Match directory.get_radio_by_image(): prefer a compat entry that names
+    # the variant, else fall back to vendor/model alone. MODEL_COMPAT is
+    # populated by @directory.model_compat as drivers import, so before any
+    # driver is loaded this is a no-op and the catalog's compat entries handle
+    # the fast-path lookup in web/js/image-metadata.ts.
+    compat = directory.MODEL_COMPAT.get(
+        (vendor, model, variant),
+        directory.MODEL_COMPAT.get((vendor, model)),
+    )
+    if compat:
+        vendor, model, variant = compat
     return {
         "hasMetadata": True,
         "rclass": str(metadata.get("rclass", "") or ""),
-        "vendor": vendor,
-        "model": model,
+        "vendor": str(vendor),
+        "model": str(model),
         # None (no variant recorded) and "" (an explicitly empty variant) are
         # different to CHIRP: get_radio_by_image skips the variant comparison
         # for the former and demands VARIANT == "" for the latter. Collapsing
