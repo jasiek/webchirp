@@ -843,3 +843,114 @@ test("TD-BL-1 bounds a stalled initial AT+BAUD? write by atTimeoutMs and close()
   releaseWrite2();
   await tick();
 });
+
+test("TD-BL-1 bounds a stalled AT+RST write by timeout and close()", async () => {
+  // 1. Stalled AT+RST write times out promptly at atTimeoutMs without
+  // leaving _reconnecting stuck suppressing future disconnects.
+  let releaseRst1;
+  const dongle1 = makeTidradioBl1Dongle({
+    baud: 9600,
+    async onOperation(call) {
+      if (call.operation === "ff22:response" && call.text === "AT+RST\r\n" && !releaseRst1) {
+        await new Promise((resolve) => { releaseRst1 = resolve; });
+      }
+    },
+  });
+  const port1 = new WebBluetoothSerialPort(dongle1.device, {
+    ...FAST_BL1_OPTIONS,
+    atTimeoutMs: 15,
+    disconnectTimeoutMs: 5000,
+  });
+  await port1.open({ baudRate: 9600 });
+  const started = Date.now();
+  await assert.rejects(port1.reconfigure({ baudRate: 115200 }), /Timed out writing reset command/);
+  assert.ok(Date.now() - started < 100, "stalled AT+RST write must time out promptly");
+  // Link stayed alive; a subsequent real disconnect is not suppressed.
+  let losses = 0;
+  port1.onDisconnect(() => { losses += 1; });
+  dongle1.device.gatt.disconnect();
+  assert.equal(losses, 1);
+  releaseRst1?.();
+  await port1.close();
+
+  // 2. Closing the port while AT+RST write is stalled unblocks close() immediately.
+  let releaseRst2;
+  const dongle2 = makeTidradioBl1Dongle({
+    baud: 9600,
+    async onOperation(call) {
+      if (call.operation === "ff22:response" && call.text === "AT+RST\r\n" && !releaseRst2) {
+        await new Promise((resolve) => { releaseRst2 = resolve; });
+      }
+    },
+  });
+  const port2 = new WebBluetoothSerialPort(dongle2.device, {
+    ...FAST_BL1_OPTIONS,
+    atTimeoutMs: 10000,
+    disconnectTimeoutMs: 10000,
+  });
+  await port2.open({ baudRate: 9600 });
+  const reconfiguring = port2.reconfigure({ baudRate: 115200 });
+  reconfiguring.catch(() => {});
+  const deadline = Date.now() + 500;
+  while (!releaseRst2 && Date.now() < deadline) {
+    await tick();
+  }
+  assert.ok(releaseRst2, "expected stalled AT+RST write to be in flight");
+  const closeStarted = Date.now();
+  await port2.close();
+  assert.ok(Date.now() - closeStarted < 200, "close() must not block on a stalled AT+RST write");
+  await assert.rejects(reconfiguring, /closed/);
+  releaseRst2();
+  await tick();
+});
+
+test("TD-BL-1 bounds a stalled initial FF21 startNotifications() by atTimeoutMs and close()", async () => {
+  // 1. Stalled initial FF21 subscribe times out promptly and cleans up on late settlement.
+  let releaseSub1;
+  const dongle1 = makeTidradioBl1Dongle({
+    baud: 115200,
+    async onOperation(call) {
+      if (call.operation === "ff21:subscribe" && !releaseSub1) {
+        await new Promise((resolve) => { releaseSub1 = resolve; });
+      }
+    },
+  });
+  const port1 = new WebBluetoothSerialPort(dongle1.device, { ...FAST_BL1_OPTIONS, atTimeoutMs: 15 });
+  const started = Date.now();
+  await assert.rejects(port1.open({ baudRate: 115200 }), /timed out enabling AT notifications/);
+  assert.ok(Date.now() - started < 100, "stalled initial FF21 subscribe must time out promptly");
+  assert.equal(dongle1.device.gatt.connected, false);
+  releaseSub1?.();
+  await tick();
+  for (const char of dongle1.allCharacteristics) {
+    assert.equal(char.listenerCount("characteristicvaluechanged"), 0);
+  }
+
+  // 2. Closing the port while initial FF21 subscribe is stalled unblocks close() immediately.
+  let releaseSub2;
+  const dongle2 = makeTidradioBl1Dongle({
+    baud: 115200,
+    async onOperation(call) {
+      if (call.operation === "ff21:subscribe" && !releaseSub2) {
+        await new Promise((resolve) => { releaseSub2 = resolve; });
+      }
+    },
+  });
+  const port2 = new WebBluetoothSerialPort(dongle2.device, { ...FAST_BL1_OPTIONS, atTimeoutMs: 10000 });
+  const opening = port2.open({ baudRate: 115200 });
+  opening.catch(() => {});
+  const deadline = Date.now() + 500;
+  while (!releaseSub2 && Date.now() < deadline) {
+    await tick();
+  }
+  assert.ok(releaseSub2, "expected stalled FF21 subscribe to be in flight");
+  const closeStarted = Date.now();
+  await port2.close();
+  assert.ok(Date.now() - closeStarted < 200, "close() must not block on a stalled FF21 subscribe");
+  await assert.rejects(opening, /closed/);
+  releaseSub2();
+  await tick();
+  for (const char of dongle2.allCharacteristics) {
+    assert.equal(char.listenerCount("characteristicvaluechanged"), 0);
+  }
+});

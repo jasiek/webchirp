@@ -14,6 +14,8 @@ import type {
 
 /** Timing overrides for a protocol-initiated adapter reset and reconnect. */
 export interface BluetoothResetReconnectOptions {
+  /** How long to wait for the reset command write itself before timing out. */
+  resetTimeoutMs?: number;
   /** How long to wait for gattserverdisconnected after the reset command. */
   disconnectTimeoutMs?: number;
   /** How long to wait after the link drops before the first reconnect attempt. */
@@ -371,6 +373,7 @@ export class WebBluetoothSerialPort implements SerialTransport {
     triggerReset: () => Promise<void>,
     rebind: (server: BluetoothRemoteGATTServer) => Promise<BluetoothRemoteGATTCharacteristic>,
     {
+      resetTimeoutMs,
       disconnectTimeoutMs = 2000,
       reconnectDelayMs = 6000,
       reconnectIntervalMs = 500,
@@ -410,9 +413,24 @@ export class WebBluetoothSerialPort implements SerialTransport {
       // Keep RX and protocol listeners attached while the reset command runs so
       // final bytes delivered before the link drops are not lost, and so a
       // recoverable write error on a still-live link leaves the port intact.
+      // Bound the write itself by resetTimeoutMs, the close signal and the
+      // expected disconnect so a stalled reset write never hangs reconfigure or
+      // close().
       let resetWriteError: unknown = null;
+      let resetWriteTimedOut = false;
+      const resetBudgetMs = resetTimeoutMs ?? disconnectTimeoutMs;
       try {
-        await triggerReset();
+        const triggerPromise = Promise.resolve().then(() => triggerReset());
+        triggerPromise.catch(() => {});
+        await raceWithDeadlineAndAbort(
+          Promise.race([triggerPromise, disconnected]),
+          Date.now() + Math.max(0, resetBudgetMs),
+          signal,
+          () => {
+            resetWriteTimedOut = true;
+            return new Error("Timed out writing reset command to Bluetooth adapter.");
+          },
+        );
       } catch (error) {
         resetWriteError = error;
       }
@@ -424,7 +442,7 @@ export class WebBluetoothSerialPort implements SerialTransport {
         // A reset write can reject just before gattserverdisconnected lands on
         // the event loop; allow a short window to distinguish that from a
         // recoverable write failure that left the GATT session alive.
-        if (!sawDisconnect && gatt.connected) {
+        if (!resetWriteTimedOut && !sawDisconnect && gatt.connected) {
           await waitForDisconnectOrTimeout(disconnected, Math.min(disconnectTimeoutMs, 50), signal);
         }
         if (signal.aborted) {

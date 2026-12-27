@@ -236,13 +236,18 @@ class TidradioBl1Protocol implements BluetoothSerialProtocol {
     });
   }
 
-  // Write an AT command that produces no FF21 reply (AT+BAUD=<code>), bounded
-  // by atTimeoutMs and the port close signal so a stalled write cannot hang.
-  _writeAtOnly(command: string, signal: AbortSignal): Promise<void> {
+  // Bound a one-shot AT GATT operation by atTimeoutMs and the port close signal
+  // so a stalled subscribe or write cannot hang open(), reconfigure() or close().
+  _boundAtOperation<T>(
+    operation: Promise<T>,
+    signal: AbortSignal,
+    timeoutMessage: string,
+  ): Promise<T> {
     if (signal.aborted) {
+      operation.catch(() => {});
       return Promise.reject(new Error("Bluetooth serial port was closed."));
     }
-    return new Promise<void>((resolve, reject) => {
+    return new Promise<T>((resolve, reject) => {
       let settled = false;
       const cleanup = () => {
         clearTimeout(timer);
@@ -255,20 +260,59 @@ class TidradioBl1Protocol implements BluetoothSerialProtocol {
         reject(error);
       };
       const onAbort = () => fail(new Error("Bluetooth serial port was closed."));
-      const timer = setTimeout(() => {
-        fail(new Error(`TIDRADIO TD-BL-1 timed out writing ${command}.`));
-      }, this.atTimeoutMs);
+      const timer = setTimeout(() => fail(new Error(timeoutMessage)), this.atTimeoutMs);
       signal.addEventListener("abort", onAbort, { once: true });
-      this.at.writeValueWithResponse(this._encoder.encode(`${command}\r\n`)).then(
-        () => {
+      operation.then(
+        (value) => {
           if (settled) return;
           settled = true;
           cleanup();
-          resolve();
+          resolve(value);
         },
         (error) => fail(error instanceof Error ? error : new Error(String(error))),
       );
     });
+  }
+
+  // Subscribe to FF21 notifications bounded by atTimeoutMs and the close signal,
+  // detaching the listener if a timed-out or aborted subscribe settles late.
+  async _subscribeAtReply(signal: AbortSignal): Promise<void> {
+    if (this._atSubscribed) return;
+    const atReply = this.atReply;
+    this._attachAtReply();
+    let cancelled = false;
+    const subscribePromise = atReply.startNotifications();
+    void subscribePromise.then(
+      () => {
+        if (cancelled || signal.aborted || this.atReply !== atReply) {
+          if (this.atReply === atReply) this._detachAtReply();
+          else atReply.removeEventListener("characteristicvaluechanged", this._onAtValue);
+        }
+      },
+      () => {},
+    );
+    try {
+      await this._boundAtOperation(
+        subscribePromise,
+        signal,
+        "TIDRADIO TD-BL-1 timed out enabling AT notifications.",
+      );
+      this._atSubscribed = true;
+    } catch (error) {
+      cancelled = true;
+      this._detachAtReply();
+      throw error;
+    }
+  }
+
+  // Write an AT command that produces no FF21 reply (AT+BAUD=<code>), bounded
+  // by atTimeoutMs and the port close signal so a stalled write cannot hang.
+  _writeAtOnly(command: string, signal: AbortSignal): Promise<void> {
+    return this._boundAtOperation(
+      this.at.writeValueWithResponse(this._encoder.encode(`${command}\r\n`)),
+      signal,
+      `TIDRADIO TD-BL-1 timed out writing ${command}.`,
+    );
   }
 
   async _queryBaud(signal: AbortSignal): Promise<number> {
@@ -297,14 +341,7 @@ class TidradioBl1Protocol implements BluetoothSerialProtocol {
       );
     }
     if (!this._atSubscribed) {
-      this._attachAtReply();
-      try {
-        await this.atReply.startNotifications();
-        this._atSubscribed = true;
-      } catch (error) {
-        this._detachAtReply();
-        throw error;
-      }
+      await this._subscribeAtReply(context.signal);
     }
     if (this._confirmedBaud === null) {
       const currentBaud = await this._queryBaud(context.signal);
@@ -345,6 +382,7 @@ class TidradioBl1Protocol implements BluetoothSerialProtocol {
         return this.rx;
       },
       {
+        resetTimeoutMs: this.atTimeoutMs,
         disconnectTimeoutMs: this.disconnectTimeoutMs,
         reconnectDelayMs: this.reconnectDelayMs,
         reconnectIntervalMs: this.reconnectIntervalMs,
