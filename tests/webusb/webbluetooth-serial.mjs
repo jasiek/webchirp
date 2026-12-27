@@ -754,3 +754,92 @@ test("TD-BL-1 bounds in-flight reconnect attempts by deadline and unblocks close
   await tick();
   assert.equal(stalledDongle.device.gatt.connected, false);
 });
+
+test("TD-BL-1 late reconnect cleanup on an abandoned port never disconnects a new port on the same device", async (t) => {
+  let releaseLateSubscribe;
+  const dongle = makeTidradioBl1Dongle({
+    baud: 9600,
+    echo: true,
+    async onOperation(call) {
+      if (call.operation === "ff01:subscribe" && dongle.state.connections === 2 && !releaseLateSubscribe) {
+        await new Promise((resolve) => { releaseLateSubscribe = resolve; });
+      }
+    },
+  });
+  const firstPort = new WebBluetoothSerialPort(dongle.device, {
+    ...FAST_BL1_OPTIONS,
+    reconnectTimeoutMs: 15,
+    reconnectIntervalMs: 5,
+  });
+  await firstPort.open({ baudRate: 9600 });
+  await assert.rejects(firstPort.reconfigure({ baudRate: 115200 }), /did not reconnect after resetting/);
+  assert.ok(releaseLateSubscribe, "expected post-reset FF01 subscribe to still be pending");
+  await firstPort.close();
+
+  // User picks the same BluetoothDevice again, producing a second wrapper.
+  const secondPort = new WebBluetoothSerialPort(dongle.device, FAST_BL1_OPTIONS);
+  t.after(() => secondPort.close());
+  let secondLosses = 0;
+  secondPort.onDisconnect(() => { secondLosses += 1; });
+  await secondPort.open({ baudRate: 115200 });
+
+  // Now the first wrapper's abandoned subscribe resolves late.
+  releaseLateSubscribe();
+  await tick();
+  assert.equal(secondLosses, 0, "late cleanup from an old wrapper must not fire loss on the new port");
+  assert.equal(dongle.device.gatt.connected, true);
+
+  // Confirm the second port is still usable.
+  const writer = secondPort.writable.getWriter();
+  const reader = secondPort.readable.getReader();
+  await writer.write(Uint8Array.of(0x99));
+  const { value } = await reader.read();
+  reader.releaseLock();
+  writer.releaseLock();
+  assert.deepEqual(Array.from(value), [0x99]);
+});
+
+test("TD-BL-1 bounds a stalled initial AT+BAUD? write by atTimeoutMs and close()", async () => {
+  // 1. Stalled FF22 write times out at atTimeoutMs instead of blocking open().
+  let releaseWrite1;
+  const dongle1 = makeTidradioBl1Dongle({
+    baud: 115200,
+    async onOperation(call) {
+      if (call.operation === "ff22:response" && !releaseWrite1) {
+        await new Promise((resolve) => { releaseWrite1 = resolve; });
+      }
+    },
+  });
+  const port1 = new WebBluetoothSerialPort(dongle1.device, { ...FAST_BL1_OPTIONS, atTimeoutMs: 15 });
+  const started = Date.now();
+  await assert.rejects(port1.open({ baudRate: 115200 }), /timed out waiting for reply to AT\+BAUD\?/);
+  assert.ok(Date.now() - started < 100, "stalled AT+BAUD? write must time out promptly");
+  assert.equal(dongle1.device.gatt.connected, false);
+  releaseWrite1?.();
+  await tick();
+
+  // 2. Closing the port while AT+BAUD? write is stalled unblocks close() immediately.
+  let releaseWrite2;
+  const dongle2 = makeTidradioBl1Dongle({
+    baud: 115200,
+    async onOperation(call) {
+      if (call.operation === "ff22:response" && !releaseWrite2) {
+        await new Promise((resolve) => { releaseWrite2 = resolve; });
+      }
+    },
+  });
+  const port2 = new WebBluetoothSerialPort(dongle2.device, { ...FAST_BL1_OPTIONS, atTimeoutMs: 10000 });
+  const opening = port2.open({ baudRate: 115200 });
+  opening.catch(() => {});
+  const deadline = Date.now() + 500;
+  while (!releaseWrite2 && Date.now() < deadline) {
+    await tick();
+  }
+  assert.ok(releaseWrite2, "expected stalled AT+BAUD? write to be in flight");
+  const closeStarted = Date.now();
+  await port2.close();
+  assert.ok(Date.now() - closeStarted < 200, "close() must not block on a stalled AT+BAUD? write");
+  await assert.rejects(opening, /closed/);
+  releaseWrite2();
+  await tick();
+});

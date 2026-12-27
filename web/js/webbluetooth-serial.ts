@@ -193,6 +193,12 @@ export const BLUETOOTH_SERIAL_DRIVERS: BluetoothSerialDriver[] = [
   tidradioBl1Driver,
 ];
 
+// Track which open WebBluetoothSerialPort session currently owns a shared
+// BluetoothRemoteGATTServer. requestPort() creates a new wrapper each time the
+// user picks the same device, so late cleanup from an abandoned wrapper must
+// check ownership here before calling gatt.disconnect().
+const ACTIVE_GATT_OWNER = new WeakMap<BluetoothRemoteGATTServer, symbol>();
+
 // Present the dongle as a serial transport (web/js/serial-transport.ts) so the
 // existing buffered bridge and every CHIRP driver retain ownership of radio
 // handshakes and memory formats.
@@ -207,6 +213,7 @@ export class WebBluetoothSerialPort implements SerialTransport {
   _options: SerialOpenOptions | null;
   _queue: Promise<void>;
   _closeController: AbortController | null;
+  _sessionToken: symbol | null;
   _reconnecting: boolean;
   _onResetDisconnect: (() => void) | null;
   _drivers: BluetoothSerialDriver[];
@@ -233,6 +240,7 @@ export class WebBluetoothSerialPort implements SerialTransport {
     this._options = null;
     this._queue = Promise.resolve();
     this._closeController = null;
+    this._sessionToken = null;
     this._reconnecting = false;
     this._onResetDisconnect = null;
     this._drivers = drivers;
@@ -320,6 +328,9 @@ export class WebBluetoothSerialPort implements SerialTransport {
       if (!gatt) {
         throw new Error("The Bluetooth device does not expose a GATT server.");
       }
+      const sessionToken = Symbol("webbluetooth-session");
+      this._sessionToken = sessionToken;
+      ACTIVE_GATT_OWNER.set(gatt, sessionToken);
       const server = await gatt.connect();
       for (const driver of this._drivers) {
         this._driver = await driver.probe(server, this._driverOptions);
@@ -369,9 +380,17 @@ export class WebBluetoothSerialPort implements SerialTransport {
     const gatt = this.device.gatt;
     const signal = this._closeController?.signal;
     const driver = this._driver;
-    if (!gatt || !signal || signal.aborted || !driver) {
+    const sessionToken = this._sessionToken;
+    if (!gatt || !signal || signal.aborted || !driver || !sessionToken) {
       throw new Error("Bluetooth serial port is not connected.");
     }
+    // Disconnect only when no newer wrapper session owns this GATT server.
+    const disconnectIfOwned = () => {
+      const owner = ACTIVE_GATT_OWNER.get(gatt);
+      if ((!owner || owner === sessionToken) && gatt.connected) {
+        gatt.disconnect();
+      }
+    };
 
     this._reconnecting = true;
 
@@ -425,7 +444,7 @@ export class WebBluetoothSerialPort implements SerialTransport {
           throw new Error("Bluetooth serial port was closed.");
         }
         if (gatt.connected) {
-          gatt.disconnect();
+          disconnectIfOwned();
         }
       }
 
@@ -450,10 +469,7 @@ export class WebBluetoothSerialPort implements SerialTransport {
           if (this._driver === driver || !this._driver) {
             driver.close?.();
           }
-          // Only drop the GATT link if no newer open() session replaced ours.
-          if ((this._closeController?.signal === signal || !this._closeController) && gatt.connected) {
-            gatt.disconnect();
-          }
+          disconnectIfOwned();
         };
         try {
           const connectPromise = gatt.connect();
@@ -495,13 +511,11 @@ export class WebBluetoothSerialPort implements SerialTransport {
           this._rx?.removeEventListener("characteristicvaluechanged", this._onValue);
           driver.close?.();
           if (signal.aborted) {
-            if (gatt.connected) gatt.disconnect();
+            disconnectIfOwned();
             throw error;
           }
           lastError = error;
-          if (gatt.connected) {
-            gatt.disconnect();
-          }
+          disconnectIfOwned();
           const remaining = deadline - Date.now();
           if (remaining <= 0) {
             break;
@@ -520,9 +534,7 @@ export class WebBluetoothSerialPort implements SerialTransport {
       this._onResetDisconnect = null;
       if (!reconnected && !preservedLiveLink && !signal.aborted) {
         // Never leave a live GATT connection behind with RX detached.
-        if (gatt.connected) {
-          gatt.disconnect();
-        }
+        disconnectIfOwned();
         this._reconnecting = false;
         const error = new Error("Bluetooth serial adapter disconnected.");
         this._controller?.error(error);
@@ -585,8 +597,15 @@ export class WebBluetoothSerialPort implements SerialTransport {
     this._rx?.removeEventListener("characteristicvaluechanged", this._onValue);
     this._controller?.close();
     this._controller = null;
-    // Disconnect immediately instead of waiting for a stuck GATT operation.
-    this.device.gatt?.disconnect();
+    // Disconnect immediately instead of waiting for a stuck GATT operation,
+    // unless a newer wrapper has already taken ownership of this GATT server.
+    const gatt = this.device.gatt;
+    const sessionToken = this._sessionToken;
+    this._sessionToken = null;
+    if (gatt && sessionToken && ACTIVE_GATT_OWNER.get(gatt) === sessionToken) {
+      ACTIVE_GATT_OWNER.delete(gatt);
+      gatt.disconnect();
+    }
     await this._queue;
     this._driver?.close?.();
     this._closeController = null;

@@ -174,56 +174,101 @@ class TidradioBl1Protocol implements BluetoothSerialProtocol {
     }
   }
 
-  // Write one AT command to FF22 (with response) and wait for its OK-terminated
-  // reply on FF21. Listening starts before the write resolves so fast replies
-  // are never missed.
-  async _sendAtCommand(command: string, signal: AbortSignal): Promise<string> {
+  // Write one AT command to FF22 (with response) and wait for both the GATT
+  // write and its OK-terminated reply on FF21 under the same atTimeoutMs timer
+  // and close AbortSignal so a stalled write cannot hang open() or close().
+  _sendAtCommand(command: string, signal: AbortSignal): Promise<string> {
     if (signal.aborted) {
-      throw new Error("Bluetooth serial port was closed.");
+      return Promise.reject(new Error("Bluetooth serial port was closed."));
     }
     this._atBuffer = "";
-    const reply = new Promise<string>((resolve, reject) => {
+    let replyText: string | null = null;
+    let writeDone = false;
+    return new Promise<string>((resolve, reject) => {
+      let settled = false;
       const cleanup = () => {
         clearTimeout(timer);
         signal.removeEventListener("abort", onAbort);
         if (this._atWaiter === waiter) this._atWaiter = null;
       };
-      const onAbort = () => {
+      const fail = (error: Error) => {
+        if (settled) return;
+        settled = true;
         cleanup();
-        reject(new Error("Bluetooth serial port was closed."));
+        reject(error);
+      };
+      const tryResolve = () => {
+        if (settled || !writeDone || replyText === null) return;
+        settled = true;
+        cleanup();
+        resolve(replyText);
+      };
+      const onAbort = () => {
+        fail(new Error("Bluetooth serial port was closed."));
       };
       const waiter: AtWaiter = {
         check: () => {
           const match = /^([\s\S]*?)\r?\n?OK\s*$/.exec(this._atBuffer);
           if (match) {
-            cleanup();
-            resolve(match[1].trim());
+            replyText = match[1].trim();
+            tryResolve();
           } else if (/ERROR/i.test(this._atBuffer)) {
-            cleanup();
-            reject(new Error(`TIDRADIO TD-BL-1 rejected ${command}: ${this._atBuffer.trim()}`));
+            fail(new Error(`TIDRADIO TD-BL-1 rejected ${command}: ${this._atBuffer.trim()}`));
           }
         },
-        fail: (error: Error) => {
-          cleanup();
-          reject(error);
-        },
+        fail,
       };
       const timer = setTimeout(() => {
-        waiter.fail(new Error(`TIDRADIO TD-BL-1 timed out waiting for reply to ${command}.`));
+        fail(new Error(`TIDRADIO TD-BL-1 timed out waiting for reply to ${command}.`));
       }, this.atTimeoutMs);
       signal.addEventListener("abort", onAbort, { once: true });
       this._atWaiter = waiter;
+      // FF22 silently ignores write-without-response; AT commands require a response.
+      this.at.writeValueWithResponse(this._encoder.encode(`${command}\r\n`)).then(
+        () => {
+          writeDone = true;
+          tryResolve();
+        },
+        (error) => {
+          fail(error instanceof Error ? error : new Error(String(error)));
+        },
+      );
     });
-    // Prevent an unhandled rejection if the write throws or closes first.
-    reply.catch(() => {});
-    // FF22 silently ignores write-without-response; AT commands require a response.
-    try {
-      await this.at.writeValueWithResponse(this._encoder.encode(`${command}\r\n`));
-    } catch (error) {
-      this._atWaiter?.fail(error instanceof Error ? error : new Error(String(error)));
-      throw error;
+  }
+
+  // Write an AT command that produces no FF21 reply (AT+BAUD=<code>), bounded
+  // by atTimeoutMs and the port close signal so a stalled write cannot hang.
+  _writeAtOnly(command: string, signal: AbortSignal): Promise<void> {
+    if (signal.aborted) {
+      return Promise.reject(new Error("Bluetooth serial port was closed."));
     }
-    return reply;
+    return new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const cleanup = () => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", onAbort);
+      };
+      const fail = (error: Error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(error);
+      };
+      const onAbort = () => fail(new Error("Bluetooth serial port was closed."));
+      const timer = setTimeout(() => {
+        fail(new Error(`TIDRADIO TD-BL-1 timed out writing ${command}.`));
+      }, this.atTimeoutMs);
+      signal.addEventListener("abort", onAbort, { once: true });
+      this.at.writeValueWithResponse(this._encoder.encode(`${command}\r\n`)).then(
+        () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve();
+        },
+        (error) => fail(error instanceof Error ? error : new Error(String(error))),
+      );
+    });
   }
 
   async _queryBaud(signal: AbortSignal): Promise<number> {
@@ -270,7 +315,7 @@ class TidradioBl1Protocol implements BluetoothSerialProtocol {
     // Clear the confirmed rate before changing it so a rollback after a partial
     // failure re-queries the dongle instead of trusting stale port options.
     this._confirmedBaud = null;
-    await this.at.writeValueWithResponse(this._encoder.encode(`AT+BAUD=${code}\r\n`));
+    await this._writeAtOnly(`AT+BAUD=${code}`, context.signal);
     await context.delay(this.baudWriteDelayMs);
     await context.reconnectAfterReset(
       // Let AT+RST write failures propagate: WebBluetoothSerialPort suppresses
