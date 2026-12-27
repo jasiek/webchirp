@@ -5,7 +5,8 @@ import { isPortSelectionCancelled } from "../../web/js/serial-errors.ts";
 import { WebBluetoothSerialPort, createWebBluetoothSerial } from "../../web/js/webbluetooth-serial.ts";
 import { bt1adDriver } from "../../web/js/webbluetooth/bt-1ad.ts";
 import { ffe0UartDriver } from "../../web/js/webbluetooth/ffe0-uart.ts";
-import { makeBluetoothDongle, makeBluetoothRadio } from "../support/fake-bluetooth.mjs";
+import { TD_BL1_BAUD_CODES, tidradioBl1Driver } from "../../web/js/webbluetooth/tidradio-bl1.ts";
+import { makeBluetoothDongle, makeBluetoothRadio, makeTidradioBl1Dongle } from "../support/fake-bluetooth.mjs";
 import { withNavigator, tick } from "../support/globals.mjs";
 
 // Open the actual provider without its hardware settling delay in unit tests.
@@ -29,7 +30,7 @@ async function openBridge(t, dongle = makeBluetoothDongle()) {
   return { bridge, port, ...dongle };
 }
 
-test("Bluetooth chooser lists BT-1AD and built-in FFE0 radios and grants both UART services", async (t) => {
+test("Bluetooth chooser lists BT-1AD, built-in FFE0 radios and TIDRADIO TD-BL-1 with both UART services", async (t) => {
   const dongle = makeBluetoothDongle();
   let requested;
   withNavigator(t, { bluetooth: { async requestDevice(options) { requested = options; return dongle.device; } } });
@@ -40,6 +41,7 @@ test("Bluetooth chooser lists BT-1AD and built-in FFE0 radios and grants both UA
       { services: ["0000bf98-0000-1000-8000-00805f9b34fb"] },
       { services: ["0000ffe0-0000-1000-8000-00805f9b34fb"] },
       { namePrefix: "walkie-talkie" },
+      { namePrefix: "TIDRADIO" },
     ],
     optionalServices: ["0000ff00-0000-1000-8000-00805f9b34fb", "0000ffe0-0000-1000-8000-00805f9b34fb"],
   });
@@ -328,4 +330,286 @@ test("built-in Bluetooth refuses settings other than 8N1 before subscribing", as
   const port = new WebBluetoothSerialPort(radio.device, { drivers: [ffe0UartDriver] });
   await assert.rejects(port.open({ baudRate: 115200, parity: "even" }), /8N1/);
   assert.ok(radio.calls.every((call) => call.operation !== "ffe1:subscribe"));
+});
+
+// TIDRADIO TD-BL-1: FF01/FF02 radio UART + FF21/FF22 AT channel with AT+RST reboot on baud change.
+const FAST_BL1_OPTIONS = {
+  baudWriteDelayMs: 0,
+  atTimeoutMs: 300,
+  disconnectTimeoutMs: 200,
+  reconnectDelayMs: 0,
+  reconnectIntervalMs: 1,
+  reconnectTimeoutMs: 500,
+};
+
+async function openBl1(t, dongle = makeTidradioBl1Dongle(), baudRate = 115200, extraOptions = {}) {
+  const port = new WebBluetoothSerialPort(dongle.device, { ...FAST_BL1_OPTIONS, ...extraOptions });
+  t.after(() => port.close());
+  await port.open({ baudRate });
+  return { port, ...dongle };
+}
+
+test("TD-BL-1 is matched by GATT profile and skips AT+RST when stored baud already matches", async (t) => {
+  const dongle = makeTidradioBl1Dongle({ baud: 115200 });
+  dongle.device.name = "Renamed dongle";
+  const { port, calls, state } = await openBl1(t, dongle, 115200);
+  assert.equal(port.driverName, "TIDRADIO TD-BL-1");
+  assert.deepEqual(port.capabilities, { framing: false, signals: false, reconfigure: "update" });
+  assert.equal(state.connections, 1, "matching baud rate must not reboot or reconnect");
+  const atWrites = calls.filter((call) => call.operation === "ff22:response").map((call) => call.text);
+  assert.deepEqual(atWrites, ["AT+BAUD?\r\n"]);
+  await port.reconfigure({ baudRate: 115200 });
+  assert.equal(calls.filter((call) => call.operation === "ff22:response").length, 1);
+});
+
+test("TD-BL-1 changes baud via AT+BAUD=<code>, AT+RST, retries reconnect, rebinds and verifies", async (t) => {
+  assert.deepEqual(TD_BL1_BAUD_CODES, { 9600: 2, 38400: 5, 57600: 6, 115200: 7 });
+  for (const [baudText, code] of Object.entries(TD_BL1_BAUD_CODES)) {
+    const targetBaud = Number(baudText);
+    const initialBaud = targetBaud === 115200 ? 9600 : 115200;
+    const dongle = makeTidradioBl1Dongle({
+      baud: initialBaud,
+      echo: true,
+      failReconnects: 2,
+      rstRejectsWrite: true,
+    });
+    const port = new WebBluetoothSerialPort(dongle.device, FAST_BL1_OPTIONS);
+    let losses = 0;
+    port.onDisconnect(() => { losses += 1; });
+    await port.open({ baudRate: targetBaud });
+    assert.equal(losses, 0, "expected AT+RST reboot must not report port loss");
+    assert.equal(dongle.state.activeBaud, targetBaud);
+    assert.equal(dongle.state.connections, 2);
+    const atWrites = dongle.calls.filter((call) => call.operation === "ff22:response").map((call) => call.text);
+    assert.deepEqual(atWrites, ["AT+BAUD?\r\n", `AT+BAUD=${code}\r\n`, "AT+RST\r\n", "AT+BAUD?\r\n"]);
+
+    // Verify radio data flows over the rebound post-reset characteristics.
+    const writer = port.writable.getWriter();
+    const reader = port.readable.getReader();
+    await writer.write(Uint8Array.of(0x55, 0xaa));
+    const { value } = await reader.read();
+    reader.releaseLock();
+    writer.releaseLock();
+    assert.deepEqual(Array.from(value), [0x55, 0xaa]);
+
+    await port.close();
+    assert.equal(dongle.device.listenerCount("gattserverdisconnected"), 0);
+    for (const char of dongle.allCharacteristics) {
+      assert.equal(char.listenerCount("characteristicvaluechanged"), 0);
+    }
+  }
+});
+
+test("TD-BL-1 mid-session reconfigure survives AT+RST with streams and buffered bytes intact", async (t) => {
+  const dongle = makeTidradioBl1Dongle({ baud: 9600, echo: true });
+  withNavigator(t, { bluetooth: { requestDevice() {} } });
+  const port = new WebBluetoothSerialPort(dongle.device, FAST_BL1_OPTIONS);
+  const bridge = new BrowserSerialBridge({
+    createWebBluetoothSerial: () => ({ requestPort: async () => port }),
+  });
+  bridge.setPreferredTransport("webbluetooth");
+  t.after(() => bridge.close());
+  let losses = 0;
+  bridge.onPortLost = () => { losses += 1; };
+
+  await bridge.open(9600);
+  const reader = bridge.reader;
+  const writer = bridge.writer;
+  dongle.notify(new DataView(Uint8Array.of(0x11).buffer));
+  await tick();
+
+  await bridge.reconfigure({ baudRate: 57600 });
+  assert.equal(losses, 0);
+  assert.equal(bridge.port, port);
+  assert.equal(bridge.reader, reader);
+  assert.equal(bridge.writer, writer);
+  assert.equal(bridge.baudRate, 57600);
+  assert.equal(dongle.state.activeBaud, 57600);
+
+  await bridge.writeBytes([0x22]);
+  assert.deepEqual(await bridge.readBytes(2, 500), [0x11, 0x22]);
+});
+
+test("TD-BL-1 AT parser strips NUL padding, handles chunked replies and offset DataViews", async (t) => {
+  const encoder = new TextEncoder();
+  const dongle = makeTidradioBl1Dongle({
+    baud: 38400,
+    onAtCommand(cmd, { notifyAt }) {
+      if (cmd !== "AT+BAUD?") return false;
+      setImmediate(() => {
+        notifyAt(new Uint8Array([0, 0, 0]));
+        const padded = encoder.encode("XX+BAUD: 38400YY");
+        notifyAt(new DataView(padded.buffer, 2, padded.length - 4));
+        notifyAt("bps\r\nOK\0\0\0");
+      });
+      return true;
+    },
+  });
+  const { port, state } = await openBl1(t, dongle, 38400);
+  assert.equal(port.driverName, "TIDRADIO TD-BL-1");
+  assert.equal(state.connections, 1);
+});
+
+test("TD-BL-1 writes 20-byte chunks to FF02 without response, falling back to with-response", async (t) => {
+  const { port, calls } = await openBl1(t, makeTidradioBl1Dongle({ baud: 115200 }), 115200);
+  const writer = port.writable.getWriter();
+  const bytes = Uint8Array.from({ length: 45 }, (_, i) => i);
+  await writer.write(bytes);
+  writer.releaseLock();
+  const writes = calls.filter((call) => call.operation === "ff02:command");
+  assert.deepEqual(writes.map((call) => call.bytes.length), [20, 20, 5]);
+  assert.deepEqual(writes.flatMap((call) => call.bytes), Array.from(bytes));
+
+  const ackDongle = makeTidradioBl1Dongle({ baud: 115200, txProperties: { write: true, writeWithoutResponse: false } });
+  const ack = await openBl1(t, ackDongle, 115200);
+  const ackWriter = ack.port.writable.getWriter();
+  await ackWriter.write(Uint8Array.of(1, 2, 3));
+  ackWriter.releaseLock();
+  assert.deepEqual(ackDongle.calls.at(-1), { operation: "ff02:response", bytes: [1, 2, 3] });
+});
+
+test("TD-BL-1 refuses unsupported baud rates and non-8N1 framing before subscribing", async () => {
+  for (const options of [
+    { baudRate: 19200 },
+    { baudRate: 4800 },
+    { baudRate: 0 },
+    { baudRate: 9600, parity: "even" },
+    { baudRate: 9600, stopBits: 2 },
+    { baudRate: 9600, dataBits: 7 },
+    { baudRate: 9600, flowControl: "hardware" },
+  ]) {
+    const dongle = makeTidradioBl1Dongle();
+    const port = new WebBluetoothSerialPort(dongle.device, FAST_BL1_OPTIONS);
+    await assert.rejects(port.open(options), /9600, 38400, 57600, 115200|8N1/);
+    assert.ok(dongle.calls.every((call) => !/:subscribe|:response|:command/.test(call.operation)));
+    assert.equal(dongle.device.gatt.connected, false);
+  }
+});
+
+test("missing or incompatible TD-BL-1 characteristics reject without protocol writes", async () => {
+  const cases = [
+    { omitCharacteristics: ["ff22"] },
+    { omitCharacteristics: ["ff21"] },
+    { atProperties: { write: false, writeWithoutResponse: true } },
+    { atReplyProperties: { notify: false } },
+    { rxProperties: { notify: false, indicate: true } },
+    { txProperties: { write: false, writeWithoutResponse: false } },
+  ];
+  for (const config of cases) {
+    const dongle = makeTidradioBl1Dongle(config);
+    const port = new WebBluetoothSerialPort(dongle.device, { drivers: [tidradioBl1Driver], ...FAST_BL1_OPTIONS });
+    await assert.rejects(port.open({ baudRate: 115200 }), /No supported BLE serial driver/);
+    assert.equal(dongle.device.gatt.connected, false);
+    assert.ok(dongle.calls.every((call) => !/:subscribe|:response|:command/.test(call.operation)));
+  }
+});
+
+test("TD-BL-1 close during post-reset wait aborts immediately without leaking listeners", async () => {
+  const dongle = makeTidradioBl1Dongle({ baud: 115200 });
+  const port = new WebBluetoothSerialPort(dongle.device, {
+    ...FAST_BL1_OPTIONS,
+    reconnectDelayMs: 10000,
+  });
+  const opening = port.open({ baudRate: 9600 });
+  opening.catch(() => {});
+  // Wait until AT+RST has dropped the link and the port is sleeping before reconnect.
+  const deadline = Date.now() + 500;
+  while (dongle.calls.every((call) => call.text !== "AT+RST\r\n") && Date.now() < deadline) {
+    await tick();
+  }
+  await tick();
+  const started = Date.now();
+  await port.close();
+  await assert.rejects(opening, /closed/);
+  assert.ok(Date.now() - started < 500, "close() must abort the reboot delay instead of waiting for it");
+  assert.equal(dongle.device.listenerCount("gattserverdisconnected"), 0);
+  for (const char of dongle.allCharacteristics) {
+    assert.equal(char.listenerCount("characteristicvaluechanged"), 0);
+  }
+});
+
+test("TD-BL-1 reports failure cleanly on AT timeout, bad post-reset baud or failed reconnect", async () => {
+  // 1. AT+BAUD? times out (no reply on FF21).
+  const silent = makeTidradioBl1Dongle({ onAtCommand: () => true });
+  const silentPort = new WebBluetoothSerialPort(silent.device, { ...FAST_BL1_OPTIONS, atTimeoutMs: 30 });
+  await assert.rejects(silentPort.open({ baudRate: 115200 }), /timed out waiting for reply to AT\+BAUD\?/);
+  assert.equal(silent.device.gatt.connected, false);
+  for (const char of silent.allCharacteristics) {
+    assert.equal(char.listenerCount("characteristicvaluechanged"), 0);
+  }
+
+  // 2. Dongle fails to reconnect after AT+RST during reconfigure.
+  const dying = makeTidradioBl1Dongle({ baud: 9600, failReconnects: 100 });
+  const dyingPort = new WebBluetoothSerialPort(dying.device, {
+    ...FAST_BL1_OPTIONS,
+    reconnectTimeoutMs: 15,
+    reconnectIntervalMs: 5,
+  });
+  let losses = 0;
+  dyingPort.onDisconnect(() => { losses += 1; });
+  await dyingPort.open({ baudRate: 9600 });
+  await assert.rejects(dyingPort.reconfigure({ baudRate: 115200 }), /did not reconnect after resetting/);
+  assert.equal(losses, 1);
+  await dyingPort.close();
+
+  // 3. Dongle comes back reporting the old baud rate instead of the requested one.
+  const stubborn = makeTidradioBl1Dongle({
+    baud: 9600,
+    onAtCommand(cmd, { notifyAt }) {
+      if (cmd !== "AT+BAUD?") return false;
+      setImmediate(() => notifyAt("+BAUD: 9600bps\r\nOK"));
+      return true;
+    },
+  });
+  const stubbornPort = new WebBluetoothSerialPort(stubborn.device, FAST_BL1_OPTIONS);
+  await assert.rejects(
+    stubbornPort.open({ baudRate: 115200 }),
+    /reported 9600 baud after switching to 115200 baud/,
+  );
+  assert.equal(stubborn.device.gatt.connected, false);
+
+  // 4. A transient startNotifications failure during post-reset reconnect cleans
+  // up partial listeners and succeeds on the next retry.
+  let failedOnce = false;
+  const flaky = makeTidradioBl1Dongle({
+    baud: 115200,
+    echo: true,
+    async onOperation(call) {
+      if (flaky.state.connections === 2 && !failedOnce && call.operation === "ff01:subscribe") {
+        failedOnce = true;
+        throw new DOMException("Transient GATT error after reboot", "NetworkError");
+      }
+    },
+  });
+  const flakyPort = new WebBluetoothSerialPort(flaky.device, FAST_BL1_OPTIONS);
+  await flakyPort.open({ baudRate: 9600 });
+  assert.equal(flaky.state.connections, 3);
+  await flakyPort.close();
+  for (const char of flaky.allCharacteristics) {
+    assert.equal(char.listenerCount("characteristicvaluechanged"), 0);
+  }
+
+  // 5. If post-reset AT+BAUD? fails after a reboot, a subsequent rollback
+  // reconfigure to the previous rate does not treat stale port options as a
+  // no-op and actually switches the dongle back.
+  let baudQueries = 0;
+  const rollbackDongle = makeTidradioBl1Dongle({
+    baud: 9600,
+    onAtCommand(cmd, { notifyAt }) {
+      if (cmd !== "AT+BAUD?") return false;
+      baudQueries += 1;
+      if (baudQueries === 2) {
+        setImmediate(() => notifyAt("ERROR\r\n"));
+        return true;
+      }
+      return false;
+    },
+  });
+  const rollbackPort = new WebBluetoothSerialPort(rollbackDongle.device, FAST_BL1_OPTIONS);
+  await rollbackPort.open({ baudRate: 9600 });
+  await assert.rejects(rollbackPort.reconfigure({ baudRate: 115200 }), /rejected AT\+BAUD\?/);
+  assert.equal(rollbackDongle.state.activeBaud, 115200);
+  await rollbackPort.reconfigure({ baudRate: 9600 });
+  assert.equal(rollbackDongle.state.activeBaud, 9600);
+  await rollbackPort.close();
 });

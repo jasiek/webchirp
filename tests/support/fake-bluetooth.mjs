@@ -122,3 +122,176 @@ export function makeBluetoothRadio({ onOperation = async () => {}, echo = false,
   } });
   return { device, uart, calls, characteristics, notify };
 }
+
+// Model the TIDRADIO TD-BL-1 GATT surface on service FF00:
+//   - Radio data: write FF02 (TX), notify FF01 (RX)
+//   - Dongle AT:  write-with-response FF22, notify FF21
+// Each GATT connect() hands out fresh characteristic objects, matching browser
+// invalidation across AT+RST reboots so tests verify rebind and listener cleanup.
+export function makeTidradioBl1Dongle({
+  baud = 115200,
+  onOperation = async () => {},
+  onAtCommand = null,
+  echo = false,
+  failReconnects = 0,
+  txProperties = { write: true, writeWithoutResponse: true },
+  rxProperties = { notify: true },
+  atProperties = { write: true },
+  atReplyProperties = { notify: true },
+  omitCharacteristics = [],
+  rstRejectsWrite = false,
+} = {}) {
+  const BAUD_BY_CODE = { 2: 9600, 5: 38400, 6: 57600, 7: 115200 };
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder();
+  const calls = [];
+  const allCharacteristics = [];
+  const state = {
+    activeBaud: baud,
+    storedBaud: baud,
+    connections: 0,
+    remainingReconnectFailures: failReconnects,
+  };
+  const omitted = new Set(omitCharacteristics);
+  let device;
+  let currentChars = new Map();
+
+  function makeChar(uuid, properties) {
+    const char = makeEmitter({
+      uuid: `0000${uuid}-0000-1000-8000-00805f9b34fb`,
+      properties: { ...properties },
+      async startNotifications() { await record(`${uuid}:subscribe`); return char; },
+      async writeValueWithResponse(bytes) { await record(`${uuid}:response`, bytes); },
+      async writeValueWithoutResponse(bytes) { await record(`${uuid}:command`, bytes); },
+    });
+    allCharacteristics.push(char);
+    return char;
+  }
+
+  function buildSessionCharacteristics() {
+    const map = new Map();
+    if (!omitted.has("ff02")) map.set("ff02", makeChar("ff02", txProperties));
+    if (!omitted.has("ff01")) map.set("ff01", makeChar("ff01", rxProperties));
+    if (!omitted.has("ff22")) map.set("ff22", makeChar("ff22", atProperties));
+    if (!omitted.has("ff21")) map.set("ff21", makeChar("ff21", atReplyProperties));
+    currentChars = map;
+  }
+
+  function notifyChar(short, value) {
+    const char = currentChars.get(short);
+    if (!char) return;
+    char.value = value instanceof DataView ? value : new DataView(Uint8Array.from(value).buffer);
+    char.emit("characteristicvaluechanged", { target: char });
+  }
+
+  function notify(value) {
+    notifyChar("ff01", value);
+  }
+
+  function notifyAt(value) {
+    notifyChar("ff21", typeof value === "string" ? encoder.encode(value) : value);
+  }
+
+  function handleAt(text) {
+    const cmd = text.trim();
+    if (onAtCommand) {
+      const handled = onAtCommand(cmd, { state, notifyAt, device });
+      if (handled === true) return;
+    }
+    if (cmd === "AT+NAME?") {
+      setImmediate(() => { if (device.gatt.connected) notifyAt("\r\n+NAME: TIDRADIO KIT\r\nOK"); });
+    } else if (cmd === "AT+BAUD?") {
+      setImmediate(() => { if (device.gatt.connected) notifyAt(`+BAUD: ${state.activeBaud}bps\r\nOK`); });
+    } else if (cmd.startsWith("AT+BAUD=")) {
+      const code = Number(cmd.slice(8));
+      if (BAUD_BY_CODE[code]) state.storedBaud = BAUD_BY_CODE[code];
+    } else if (cmd === "AT+RST") {
+      state.activeBaud = state.storedBaud;
+      setImmediate(() => {
+        if (device.gatt.connected) {
+          notifyAt("\r\nOK\0\0\0\0\0\0\0");
+          device.gatt.connected = false;
+          device.emit("gattserverdisconnected", { target: device });
+        }
+      });
+      if (rstRejectsWrite) {
+        throw new DOMException("GATT operation failed because the device disconnected.", "NetworkError");
+      }
+    } else {
+      setImmediate(() => { if (device.gatt.connected) notifyAt(new Uint8Array(text.length)); });
+    }
+  }
+
+  async function record(operation, bytes) {
+    const call = {
+      operation,
+      ...(bytes ? { bytes: Array.from(bytes) } : {}),
+      ...(operation.startsWith("ff22:") && bytes ? { text: decoder.decode(bytes) } : {}),
+    };
+    calls.push(call);
+    await onOperation(call);
+    if (echo && bytes && /^ff02:(command|response)$/.test(operation)) {
+      setImmediate(() => {
+        if (device.gatt.connected) notify(new DataView(Uint8Array.from(call.bytes).buffer));
+      });
+    }
+    if (operation === "ff22:response" && bytes) {
+      handleAt(decoder.decode(bytes));
+    }
+  }
+
+  const service = {
+    async getCharacteristic(uuid) {
+      const short = uuid.slice(4, 8);
+      await record(`characteristic:${short}`);
+      if (!currentChars.has(short)) throw new DOMException("Missing characteristic", "NotFoundError");
+      return currentChars.get(short);
+    },
+  };
+
+  device = makeEmitter({
+    name: "TIDRADIO KIT",
+    gatt: {
+      connected: false,
+      async connect() {
+        await record("connect");
+        if (state.connections > 0 && state.remainingReconnectFailures > 0) {
+          state.remainingReconnectFailures -= 1;
+          throw new DOMException("Connection failed while rebooting.", "NetworkError");
+        }
+        state.connections += 1;
+        this.connected = true;
+        buildSessionCharacteristics();
+        return this;
+      },
+      async getPrimaryService(uuid) {
+        await record(`service:${uuid}`);
+        if (uuid !== "0000ff00-0000-1000-8000-00805f9b34fb") {
+          throw new DOMException("Missing service", "NotFoundError");
+        }
+        return service;
+      },
+      disconnect() {
+        calls.push({ operation: "disconnect" });
+        if (this.connected) {
+          this.connected = false;
+          device.emit("gattserverdisconnected", { target: device });
+        }
+      },
+    },
+  });
+
+  return {
+    device,
+    state,
+    calls,
+    allCharacteristics,
+    get characteristics() { return currentChars; },
+    get tx() { return currentChars.get("ff02"); },
+    get rx() { return currentChars.get("ff01"); },
+    get at() { return currentChars.get("ff22"); },
+    get atReply() { return currentChars.get("ff21"); },
+    notify,
+    notifyAt,
+  };
+}

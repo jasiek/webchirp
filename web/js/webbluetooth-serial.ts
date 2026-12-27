@@ -1,5 +1,7 @@
 import { bt1adDriver } from "./webbluetooth/bt-1ad.ts";
 import { ffe0UartDriver } from "./webbluetooth/ffe0-uart.ts";
+import { tidradioBl1Driver } from "./webbluetooth/tidradio-bl1.ts";
+import { errorFields } from "./error-details.ts";
 import { createDisconnectNotifier } from "./serial-transport.ts";
 import type {
   DisconnectNotifier,
@@ -10,9 +12,43 @@ import type {
   SerialTransportCapabilities,
 } from "./serial-transport.ts";
 
+/** Timing overrides for a protocol-initiated adapter reset and reconnect. */
+export interface BluetoothResetReconnectOptions {
+  /** How long to wait for gattserverdisconnected after the reset command. */
+  disconnectTimeoutMs?: number;
+  /** How long to wait after the link drops before the first reconnect attempt. */
+  reconnectDelayMs?: number;
+  /** Pause between failed reconnect attempts while the adapter boots. */
+  reconnectIntervalMs?: number;
+  /** Total time budget for reconnecting after the initial reboot delay. */
+  reconnectTimeoutMs?: number;
+}
+
+/**
+ * Port lifecycle helpers handed to a protocol's configure() call so adapters
+ * whose baud change reboots the dongle can reconnect without breaking streams
+ * or firing a spurious port-loss event.
+ */
+export interface BluetoothConfigureContext {
+  /** Aborted when the port closes so pending waits or retries exit at once. */
+  signal: AbortSignal;
+  /** Pause for ms unless the port closes first. */
+  delay: (ms: number) => Promise<void>;
+  /**
+   * Run triggerReset(), wait for the expected GATT drop and reboot, reconnect
+   * the same BluetoothDevice, call rebind() to discover fresh characteristics
+   * and re-subscribe RX notifications onto the existing streams.
+   */
+  reconnectAfterReset: (
+    triggerReset: () => Promise<void>,
+    rebind: (server: BluetoothRemoteGATTServer) => Promise<BluetoothRemoteGATTCharacteristic>,
+    options?: BluetoothResetReconnectOptions,
+  ) => Promise<void>;
+}
+
 /**
  * A matched adapter's UART protocol, as a profile's probe() returns it
- * (web/js/webbluetooth/bt-1ad.ts and ffe0-uart.ts).
+ * (web/js/webbluetooth/bt-1ad.ts, ffe0-uart.ts and tidradio-bl1.ts).
  */
 export interface BluetoothSerialProtocol {
   /** How the debug panel names the adapter. */
@@ -26,9 +62,15 @@ export interface BluetoothSerialProtocol {
    * settings the adapter cannot carry, before any command is sent.
    */
   validateOptions: (options: SerialOpenOptions) => void;
-  configure: (options: SerialOpenOptions, previous: SerialOpenOptions | null) => Promise<void>;
+  configure: (
+    options: SerialOpenOptions,
+    previous: SerialOpenOptions | null,
+    context: BluetoothConfigureContext,
+  ) => Promise<void>;
   write: (bytes: Uint8Array) => Promise<void>;
   setSignals: (signals: SerialSignals) => Promise<void>;
+  /** Release protocol-owned listeners and pending waits when the port closes or disconnects. */
+  close?: (reason?: Error) => void;
 }
 
 /**
@@ -43,8 +85,34 @@ export interface BluetoothSerialDriver {
   probe: (server: BluetoothRemoteGATTServer, options?: object) => Promise<BluetoothSerialProtocol | null>;
 }
 
+// Pause for ms unless signal aborts first, clearing the timer either way so a
+// port close during a reboot settle never hangs close() or leaks a timer.
+function delayWithAbort(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) {
+    return Promise.reject(new Error("Bluetooth serial port was closed."));
+  }
+  if (ms <= 0) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new Error("Bluetooth serial port was closed."));
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 // Register adapter profiles here; chooser permissions and probing share this list.
-export const BLUETOOTH_SERIAL_DRIVERS: BluetoothSerialDriver[] = [bt1adDriver, ffe0UartDriver];
+export const BLUETOOTH_SERIAL_DRIVERS: BluetoothSerialDriver[] = [
+  bt1adDriver,
+  ffe0UartDriver,
+  tidradioBl1Driver,
+];
 
 // Present the dongle as a serial transport (web/js/serial-transport.ts) so the
 // existing buffered bridge and every CHIRP driver retain ownership of radio
@@ -59,6 +127,9 @@ export class WebBluetoothSerialPort implements SerialTransport {
   _rx: BluetoothRemoteGATTCharacteristic | null;
   _options: SerialOpenOptions | null;
   _queue: Promise<void>;
+  _closeController: AbortController | null;
+  _reconnecting: boolean;
+  _onResetDisconnect: (() => void) | null;
   _drivers: BluetoothSerialDriver[];
   _driverOptions: { [option: string]: unknown };
   driverName: string | null;
@@ -82,6 +153,9 @@ export class WebBluetoothSerialPort implements SerialTransport {
     this._rx = null;
     this._options = null;
     this._queue = Promise.resolve();
+    this._closeController = null;
+    this._reconnecting = false;
+    this._onResetDisconnect = null;
     this._drivers = drivers;
     this._driverOptions = driverOptions;
     this.driverName = null;
@@ -95,9 +169,14 @@ export class WebBluetoothSerialPort implements SerialTransport {
       }
     };
     this._onDisconnect = () => {
+      if (this._reconnecting) {
+        this._onResetDisconnect?.();
+        return;
+      }
       const error = new Error("Bluetooth serial adapter disconnected.");
       this._controller?.error(error);
       this._controller = null;
+      this._driver?.close?.(error);
       this._lossNotifier.fire();
     };
   }
@@ -107,10 +186,10 @@ export class WebBluetoothSerialPort implements SerialTransport {
   }
 
   // What the matched adapter profile can do. Framing and DTR/RTS are the
-  // profile's to declare (BT-1AD has neither); before open() no profile is
-  // matched, so nothing beyond the rate is promised. The UART rate always
-  // changes in place, over the same GATT link: a reconnect would drop
-  // notifications mid-clone.
+  // profile's to declare (BT-1AD and TD-BL-1 have neither); before open() no
+  // profile is matched, so nothing beyond the rate is promised. Reconfigure
+  // always happens in place so readable and writable survive it (including when
+  // an adapter such as TD-BL-1 reboots and reconnects its GATT link underneath).
   get capabilities(): SerialTransportCapabilities {
     return {
       framing: Boolean(this._driver?.supportsFraming),
@@ -154,6 +233,7 @@ export class WebBluetoothSerialPort implements SerialTransport {
       throw new Error("Bluetooth serial port is already open.");
     }
     this.driverName = null;
+    this._closeController = new AbortController();
     this.device.addEventListener("gattserverdisconnected", this._onDisconnect);
     try {
       // Null when the site may not reach the device's GATT server.
@@ -194,14 +274,155 @@ export class WebBluetoothSerialPort implements SerialTransport {
     }
   }
 
+  // Run an adapter reset that intentionally drops the GATT link (such as
+  // TD-BL-1's AT+RST after AT+BAUD=), reconnect the same BluetoothDevice, and
+  // rebind RX notifications onto the existing streams without reporting loss.
+  async _reconnectAfterReset(
+    triggerReset: () => Promise<void>,
+    rebind: (server: BluetoothRemoteGATTServer) => Promise<BluetoothRemoteGATTCharacteristic>,
+    {
+      disconnectTimeoutMs = 2000,
+      reconnectDelayMs = 6000,
+      reconnectIntervalMs = 500,
+      reconnectTimeoutMs = 15000,
+    }: BluetoothResetReconnectOptions = {},
+  ): Promise<void> {
+    const gatt = this.device.gatt;
+    const signal = this._closeController?.signal;
+    if (!gatt || !signal || signal.aborted) {
+      throw new Error("Bluetooth serial port is not connected.");
+    }
+
+    this._reconnecting = true;
+    // Detach RX before the reset drops the link so no listener stays on the
+    // outgoing GATT characteristic object.
+    this._rx?.removeEventListener("characteristicvaluechanged", this._onValue);
+
+    let sawDisconnect = false;
+    let resolveDisconnect: (() => void) | null = null;
+    const disconnected = new Promise<void>((resolve) => {
+      resolveDisconnect = () => {
+        sawDisconnect = true;
+        resolve();
+      };
+    });
+    this._onResetDisconnect = () => resolveDisconnect?.();
+
+    let reconnected = false;
+    try {
+      await triggerReset();
+      if (signal.aborted) {
+        throw new Error("Bluetooth serial port was closed.");
+      }
+
+      // Wait for the reset to drop the GATT link unless it already dropped
+      // while triggerReset() was in flight.
+      if (!sawDisconnect && gatt.connected) {
+        await new Promise<void>((resolve) => {
+          const finish = () => {
+            clearTimeout(timer);
+            signal.removeEventListener("abort", finish);
+            resolve();
+          };
+          const timer = setTimeout(finish, Math.max(0, disconnectTimeoutMs));
+          signal.addEventListener("abort", finish, { once: true });
+          void disconnected.then(finish);
+        });
+      }
+      if (signal.aborted) {
+        throw new Error("Bluetooth serial port was closed.");
+      }
+      if (gatt.connected) {
+        gatt.disconnect();
+      }
+
+      // Allow the dongle to finish rebooting before probing GATT again.
+      await delayWithAbort(reconnectDelayMs, signal);
+
+      const deadline = Date.now() + Math.max(0, reconnectTimeoutMs);
+      let lastError: unknown = null;
+      while (!signal.aborted) {
+        try {
+          const server = await gatt.connect();
+          if (signal.aborted) {
+            gatt.disconnect();
+            throw new Error("Bluetooth serial port was closed.");
+          }
+          const rx = await rebind(server);
+          if (signal.aborted) {
+            gatt.disconnect();
+            throw new Error("Bluetooth serial port was closed.");
+          }
+          this._rx = rx;
+          this._rx.addEventListener("characteristicvaluechanged", this._onValue);
+          await this._rx.startNotifications();
+          if (signal.aborted) {
+            this._rx.removeEventListener("characteristicvaluechanged", this._onValue);
+            gatt.disconnect();
+            throw new Error("Bluetooth serial port was closed.");
+          }
+          if (!gatt.connected) {
+            throw new Error("Bluetooth adapter disconnected while reconnecting after reset.");
+          }
+          reconnected = true;
+          return;
+        } catch (error) {
+          this._rx?.removeEventListener("characteristicvaluechanged", this._onValue);
+          this._driver?.close?.();
+          if (signal.aborted) {
+            throw error;
+          }
+          lastError = error;
+          if (gatt.connected) {
+            gatt.disconnect();
+          }
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) {
+            break;
+          }
+          await delayWithAbort(Math.min(reconnectIntervalMs, remaining), signal);
+        }
+      }
+      if (signal.aborted) {
+        throw new Error("Bluetooth serial port was closed.");
+      }
+      const detail = errorFields(lastError).message;
+      throw new Error(
+        `Bluetooth adapter did not reconnect after resetting${detail ? `: ${detail}` : "."}`,
+      );
+    } finally {
+      this._onResetDisconnect = null;
+      if (!reconnected && !signal.aborted) {
+        // Never leave a live GATT connection behind with RX detached.
+        if (gatt.connected) {
+          gatt.disconnect();
+        }
+        this._reconnecting = false;
+        const error = new Error("Bluetooth serial adapter disconnected.");
+        this._controller?.error(error);
+        this._controller = null;
+        this._driver?.close?.(error);
+        this._lossNotifier.fire();
+      } else {
+        this._reconnecting = false;
+      }
+    }
+  }
+
   // Serialize device-specific UART changes with outgoing data on the same link.
   async reconfigure(options: SerialOpenOptions): Promise<void> {
     this._driver?.validateOptions(options);
     await this._enqueue(async () => {
-      if (!this.device.gatt?.connected || !this._driver) {
+      if (!this.device.gatt?.connected || !this._driver || !this._closeController) {
         throw new Error("Bluetooth serial port is not connected.");
       }
-      await this._driver.configure(options, this._options);
+      const signal = this._closeController.signal;
+      await this._driver.configure(options, this._options, {
+        signal,
+        delay: (ms) => delayWithAbort(ms, signal),
+        reconnectAfterReset: (triggerReset, rebind, resetOptions) =>
+          this._reconnectAfterReset(triggerReset, rebind, resetOptions),
+      });
       if (!this.device.gatt?.connected) {
         throw new Error("Bluetooth adapter disconnected while setting the baud rate.");
       }
@@ -232,6 +453,8 @@ export class WebBluetoothSerialPort implements SerialTransport {
   // as device loss. Safe after a partial open or an actual link loss.
   async close() {
     this._lossNotifier.disarm();
+    this._closeController?.abort();
+    this._driver?.close?.();
     this.device.removeEventListener("gattserverdisconnected", this._onDisconnect);
     this._rx?.removeEventListener("characteristicvaluechanged", this._onValue);
     this._controller?.close();
@@ -239,6 +462,10 @@ export class WebBluetoothSerialPort implements SerialTransport {
     // Disconnect immediately instead of waiting for a stuck GATT operation.
     this.device.gatt?.disconnect();
     await this._queue;
+    this._driver?.close?.();
+    this._closeController = null;
+    this._reconnecting = false;
+    this._onResetDisconnect = null;
     this._driver = null;
     this._rx = null;
     this._options = null;
