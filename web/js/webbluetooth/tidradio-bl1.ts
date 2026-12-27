@@ -273,13 +273,10 @@ class TidradioBl1Protocol implements BluetoothSerialProtocol {
     await this.at.writeValueWithResponse(this._encoder.encode(`AT+BAUD=${code}\r\n`));
     await context.delay(this.baudWriteDelayMs);
     await context.reconnectAfterReset(
-      async () => {
-        this._detachAtReply();
-        this._atSubscribed = false;
-        this._atBuffer = "";
-        // AT+RST reboots the dongle and drops the BLE link, so this write may reject.
-        await this.at.writeValueWithResponse(this._encoder.encode("AT+RST\r\n")).catch(() => {});
-      },
+      // Let AT+RST write failures propagate: WebBluetoothSerialPort suppresses
+      // a rejection only when the expected GATT disconnect follows, and keeps
+      // the live subscriptions intact for rollback if the write failed locally.
+      () => this.at.writeValueWithResponse(this._encoder.encode("AT+RST\r\n")),
       async (server) => {
         const chars = await discoverCharacteristics(server);
         if (context.signal.aborted) {

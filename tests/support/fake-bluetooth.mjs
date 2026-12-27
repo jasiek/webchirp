@@ -156,13 +156,32 @@ export function makeTidradioBl1Dongle({
   let device;
   let currentChars = new Map();
 
+  function assertCurrentCharacteristic(uuid, char) {
+    if (!device.gatt.connected || currentChars.get(uuid) !== char) {
+      throw new DOMException(
+        `GATT characteristic ${uuid} is no longer valid for the active connection.`,
+        "NetworkError",
+      );
+    }
+  }
+
   function makeChar(uuid, properties) {
     const char = makeEmitter({
       uuid: `0000${uuid}-0000-1000-8000-00805f9b34fb`,
       properties: { ...properties },
-      async startNotifications() { await record(`${uuid}:subscribe`); return char; },
-      async writeValueWithResponse(bytes) { await record(`${uuid}:response`, bytes); },
-      async writeValueWithoutResponse(bytes) { await record(`${uuid}:command`, bytes); },
+      async startNotifications() {
+        assertCurrentCharacteristic(uuid, char);
+        await record(`${uuid}:subscribe`);
+        return char;
+      },
+      async writeValueWithResponse(bytes) {
+        assertCurrentCharacteristic(uuid, char);
+        await record(`${uuid}:response`, bytes);
+      },
+      async writeValueWithoutResponse(bytes) {
+        assertCurrentCharacteristic(uuid, char);
+        await record(`${uuid}:command`, bytes);
+      },
     });
     allCharacteristics.push(char);
     return char;

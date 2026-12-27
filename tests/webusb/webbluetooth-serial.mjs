@@ -613,3 +613,144 @@ test("TD-BL-1 reports failure cleanly on AT timeout, bad post-reset baud or fail
   assert.equal(rollbackDongle.state.activeBaud, 9600);
   await rollbackPort.close();
 });
+
+test("TD-BL-1 fake rejects stale pre-reset GATT handles after reconnect", async (t) => {
+  const dongle = makeTidradioBl1Dongle({ baud: 9600, echo: true });
+  const port = new WebBluetoothSerialPort(dongle.device, FAST_BL1_OPTIONS);
+  t.after(() => port.close());
+  await port.open({ baudRate: 9600 });
+  const oldTx = dongle.tx;
+  const oldAt = dongle.at;
+
+  await port.reconfigure({ baudRate: 115200 });
+  assert.notEqual(dongle.tx, oldTx);
+  assert.notEqual(dongle.at, oldAt);
+  await assert.rejects(oldTx.writeValueWithoutResponse(Uint8Array.of(0x55)), /no longer valid/);
+  await assert.rejects(oldAt.writeValueWithResponse(new TextEncoder().encode("AT+BAUD?\r\n")), /no longer valid/);
+});
+
+test("TD-BL-1 preserves live link and original error when AT+RST fails without disconnecting", async (t) => {
+  const dongle = makeTidradioBl1Dongle({
+    baud: 9600,
+    echo: true,
+    async onOperation(call) {
+      if (call.operation === "ff22:response" && call.text === "AT+RST\r\n") {
+        throw new DOMException("GATT operation already in progress.", "NetworkError");
+      }
+    },
+  });
+  withNavigator(t, { bluetooth: { requestDevice() {} } });
+  const port = new WebBluetoothSerialPort(dongle.device, { ...FAST_BL1_OPTIONS, disconnectTimeoutMs: 20 });
+  const bridge = new BrowserSerialBridge({
+    createWebBluetoothSerial: () => ({ requestPort: async () => port }),
+  });
+  bridge.setPreferredTransport("webbluetooth");
+  t.after(() => bridge.close());
+  let losses = 0;
+  bridge.onPortLost = () => { losses += 1; };
+
+  await bridge.open(9600);
+  await assert.rejects(
+    bridge.reconfigure({ baudRate: 115200 }),
+    /GATT operation already in progress/,
+  );
+  assert.equal(losses, 0, "recoverable reset write error must not drop the session");
+  assert.equal(dongle.device.gatt.connected, true);
+  assert.equal(bridge.port, port);
+  assert.equal(bridge.baudRate, 9600);
+  // Live FF01/FF02 streams remain usable after rollback.
+  await bridge.writeBytes([0x42]);
+  assert.deepEqual(await bridge.readBytes(1, 500), [0x42]);
+});
+
+test("TD-BL-1 keeps receiving FF01 bytes until AT+RST disconnects the link", async (t) => {
+  let dongle;
+  dongle = makeTidradioBl1Dongle({
+    baud: 9600,
+    echo: true,
+    async onOperation(call) {
+      if (call.operation === "ff22:response" && call.text === "AT+RST\r\n") {
+        dongle.notify(new DataView(Uint8Array.of(0x02).buffer));
+      }
+    },
+  });
+  withNavigator(t, { bluetooth: { requestDevice() {} } });
+  const port = new WebBluetoothSerialPort(dongle.device, FAST_BL1_OPTIONS);
+  const bridge = new BrowserSerialBridge({
+    createWebBluetoothSerial: () => ({ requestPort: async () => port }),
+  });
+  bridge.setPreferredTransport("webbluetooth");
+  t.after(() => bridge.close());
+
+  await bridge.open(9600);
+  dongle.notify(new DataView(Uint8Array.of(0x01).buffer));
+  await tick();
+
+  await bridge.reconfigure({ baudRate: 115200 });
+  await bridge.writeBytes([0x03]);
+  assert.deepEqual(await bridge.readBytes(3, 500), [0x01, 0x02, 0x03]);
+});
+
+test("TD-BL-1 bounds in-flight reconnect attempts by deadline and unblocks close()", async () => {
+  // 1. A slow connect() exceeding reconnectTimeoutMs times out promptly and
+  // cleans up its late connection without rebinding.
+  let lateTimer;
+  const slowDongle = makeTidradioBl1Dongle({
+    baud: 9600,
+    async onOperation(call) {
+      if (call.operation === "connect" && slowDongle.state.connections >= 1) {
+        await new Promise((resolve) => { lateTimer = setTimeout(resolve, 120); });
+      }
+    },
+  });
+  const slowPort = new WebBluetoothSerialPort(slowDongle.device, {
+    ...FAST_BL1_OPTIONS,
+    reconnectTimeoutMs: 15,
+    reconnectIntervalMs: 5,
+  });
+  let losses = 0;
+  slowPort.onDisconnect(() => { losses += 1; });
+  await slowPort.open({ baudRate: 9600 });
+  const started = Date.now();
+  await assert.rejects(slowPort.reconfigure({ baudRate: 115200 }), /did not reconnect after resetting/);
+  assert.ok(Date.now() - started < 100, "reconnect must not wait for a slow connect() past the budget");
+  assert.equal(losses, 1);
+  // Wait for the late connect() to settle and verify it disconnects without rebinding.
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  clearTimeout(lateTimer);
+  assert.equal(slowDongle.device.gatt.connected, false);
+  for (const char of slowDongle.allCharacteristics) {
+    assert.equal(char.listenerCount("characteristicvaluechanged"), 0);
+  }
+  await slowPort.close();
+
+  // 2. An unresolved connect() does not block port.close().
+  let releaseConnect;
+  const stalledDongle = makeTidradioBl1Dongle({
+    baud: 9600,
+    async onOperation(call) {
+      if (call.operation === "connect" && stalledDongle.state.connections >= 1) {
+        await new Promise((resolve) => { releaseConnect = resolve; });
+      }
+    },
+  });
+  const stalledPort = new WebBluetoothSerialPort(stalledDongle.device, {
+    ...FAST_BL1_OPTIONS,
+    reconnectTimeoutMs: 10000,
+  });
+  await stalledPort.open({ baudRate: 9600 });
+  const reconfiguring = stalledPort.reconfigure({ baudRate: 115200 });
+  reconfiguring.catch(() => {});
+  const deadline = Date.now() + 500;
+  while (!releaseConnect && Date.now() < deadline) {
+    await tick();
+  }
+  assert.ok(releaseConnect, "expected stalled reconnect attempt to start");
+  const closeStarted = Date.now();
+  await stalledPort.close();
+  assert.ok(Date.now() - closeStarted < 200, "close() must not hang behind an unresolved connect()");
+  await assert.rejects(reconfiguring, /closed/);
+  releaseConnect();
+  await tick();
+  assert.equal(stalledDongle.device.gatt.connected, false);
+});
