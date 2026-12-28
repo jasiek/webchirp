@@ -1317,6 +1317,46 @@ test("TD-BL-1 serializes early FF21 replies before FF22 write resolves, forces d
   await earlyPort.open({ baudRate: 115200 });
   assert.equal(earlyDongle.state.activeBaud, 115200);
 
+  // 1b. Early FF21 ERROR reply arriving before FF22 writeValueWithResponse
+  // settles during post-reset verification must also wait for write completion
+  // so SerialBridge.reconfigure() rollback does not hit GATT busy.
+  withNavigator(t, { bluetooth: { requestDevice() {} } });
+  let baudQueries = 0;
+  let earlyErrorDongle;
+  earlyErrorDongle = makeTidradioBl1Dongle({
+    baud: 9600,
+    echo: true,
+    onAtCommand(cmd) {
+      if (cmd !== "AT+BAUD?") return false;
+      return baudQueries === 2;
+    },
+    async onOperation(call) {
+      if (call.operation === "ff22:response" && call.text === "AT+BAUD?\r\n") {
+        baudQueries += 1;
+        if (baudQueries === 2) {
+          earlyErrorDongle.notifyAt("ERROR\r\n");
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+      }
+    },
+  });
+  const earlyErrorPort = new WebBluetoothSerialPort(earlyErrorDongle.device, FAST_BL1_OPTIONS);
+  const earlyErrorBridge = new BrowserSerialBridge({
+    createWebBluetoothSerial: () => ({ requestPort: async () => earlyErrorPort }),
+  });
+  earlyErrorBridge.setPreferredTransport("webbluetooth");
+  t.after(() => earlyErrorBridge.close());
+  let earlyErrorLosses = 0;
+  earlyErrorBridge.onPortLost = () => { earlyErrorLosses += 1; };
+  await earlyErrorBridge.open(9600);
+  await assert.rejects(
+    earlyErrorBridge.reconfigure({ baudRate: 115200 }),
+    /rejected AT\+BAUD\?: ERROR/,
+  );
+  assert.equal(earlyErrorLosses, 0, "rollback must wait for in-flight AT write and preserve the session");
+  assert.equal(earlyErrorDongle.state.activeBaud, 9600);
+  assert.equal(earlyErrorDongle.state.storedBaud, 9600);
+
   // 2. AT+RST succeeds and reboots the dongle, while the OS BLE stack has not
   // fired gattserverdisconnected within disconnectTimeoutMs: _reconnectAfterReset
   // forces gatt.disconnect() and establishes a fresh connection.

@@ -209,6 +209,7 @@ class TidradioBl1Protocol implements BluetoothSerialProtocol {
     this._atWaiter?.fail(new Error("Superseded by a newer AT command."));
     this._atBuffer = "";
     let replyText: string | null = null;
+    let replyError: Error | null = null;
     let writeDone = false;
     return new Promise<string>((resolve, reject) => {
       let settled = false;
@@ -224,28 +225,42 @@ class TidradioBl1Protocol implements BluetoothSerialProtocol {
         cleanup();
         reject(error);
       };
-      const tryResolve = () => {
-        if (settled || !writeDone || replyText === null) return;
-        settled = true;
-        cleanup();
-        resolve(replyText);
+      const trySettle = () => {
+        if (settled || !writeDone) return;
+        if (replyError !== null) {
+          fail(replyError);
+        } else if (replyText !== null) {
+          settled = true;
+          cleanup();
+          resolve(replyText);
+        }
       };
       const onAbort = () => {
         fail(signalAbortError(signal));
       };
       const waiter: AtWaiter = {
         check: () => {
+          if (replyText !== null || replyError !== null) return;
           const match = /^([\s\S]*?)\r?\n?OK\s*$/.exec(this._atBuffer);
           if (match) {
             replyText = match[1].trim();
-            tryResolve();
+            trySettle();
           } else if (/\bERROR\b/i.test(this._atBuffer)) {
-            fail(new Error(`TIDRADIO TD-BL-1 rejected ${command}: ${this._atBuffer.trim()}`));
+            replyError = new Error(`TIDRADIO TD-BL-1 rejected ${command}: ${this._atBuffer.trim()}`);
+            trySettle();
           }
         },
         fail,
       };
       const timer = setTimeout(() => {
+        if (replyError !== null) {
+          fail(replyError);
+          return;
+        }
+        if (replyText !== null) {
+          fail(new Error(`TIDRADIO TD-BL-1 timed out writing ${command}.`));
+          return;
+        }
         const partial = this._atBuffer ? ` (received ${JSON.stringify(this._atBuffer)})` : "";
         fail(new Error(`TIDRADIO TD-BL-1 timed out waiting for reply to ${command}${partial}.`));
       }, this.atTimeoutMs);
@@ -255,7 +270,7 @@ class TidradioBl1Protocol implements BluetoothSerialProtocol {
       this.at.writeValueWithResponse(this._encoder.encode(`${command}\r\n`)).then(
         () => {
           writeDone = true;
-          tryResolve();
+          trySettle();
         },
         (error) => {
           fail(error);
