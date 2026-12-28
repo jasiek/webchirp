@@ -370,10 +370,10 @@ export class WebBluetoothSerialPort implements SerialTransport {
   _enqueue(operation: () => Promise<void>): Promise<void> {
     const sessionToken = this._sessionToken;
     const signal = this._closeController?.signal;
+    if (!sessionToken || !signal || signal.aborted) {
+      return Promise.reject(new Error("Bluetooth serial port is not connected."));
+    }
     const pending = this._queue.then(() => {
-      if (!sessionToken || !signal) {
-        return Promise.reject(new Error("Bluetooth serial port is not connected."));
-      }
       if (signal.aborted || this._sessionToken !== sessionToken) {
         return Promise.reject(signalAbortError(signal));
       }
@@ -536,6 +536,7 @@ export class WebBluetoothSerialPort implements SerialTransport {
 
     let reconnected = false;
     let preservedLiveLink = false;
+    let terminalFailure: unknown = null;
     try {
       // Keep RX and protocol listeners attached while the reset command runs so
       // final bytes delivered before the link drops are not lost, and so a
@@ -566,11 +567,12 @@ export class WebBluetoothSerialPort implements SerialTransport {
       }
 
       if (resetWriteError !== null) {
-        // A reset write can reject just before gattserverdisconnected lands on
-        // the event loop; allow a short window to distinguish that from a
-        // recoverable write failure that left the GATT session alive.
+        // A reset write can reject before gattserverdisconnected arrives from
+        // the OS BLE stack; wait up to the configured disconnectTimeoutMs
+        // window to distinguish a delayed disconnect from a write failure that
+        // left the GATT session alive.
         if (!resetWriteTimedOut && !sawDisconnect && gatt.connected) {
-          await waitForDisconnectOrTimeout(disconnected, Math.min(Math.max(0, disconnectTimeoutMs), 50), signal);
+          await waitForDisconnectOrTimeout(disconnected, Math.max(0, disconnectTimeoutMs), signal);
         }
         if (signal.aborted) {
           throw signalAbortError(signal);
@@ -728,6 +730,9 @@ export class WebBluetoothSerialPort implements SerialTransport {
         wrapped.stack = `${ownStack}Caused by: ${causeFields.stack}`;
       }
       throw wrapped;
+    } catch (error) {
+      terminalFailure = error;
+      throw error;
     } finally {
       this._onResetDisconnect = null;
       if (!reconnected && !preservedLiveLink && !signal.aborted) {
@@ -737,13 +742,20 @@ export class WebBluetoothSerialPort implements SerialTransport {
           ACTIVE_GATT_OWNER.delete(gatt);
         }
         this._reconnecting = false;
-        const error = new Error("Bluetooth serial adapter disconnected.");
+        const disconnectError = new Error("Bluetooth serial adapter disconnected.");
         if (this._sessionToken === sessionToken) {
           this.device.removeEventListener("gattserverdisconnected", this._onDisconnect);
-          this._controller?.error(error);
+          // Abort the session with the terminal reconnect failure before firing
+          // loss callbacks so a listener that calls close() (such as
+          // SerialBridge._handleTransportDisconnect) cannot overwrite the
+          // queued operation's underlying GATT error with "port was closed".
+          this._closeController?.abort(
+            terminalFailure instanceof Error ? terminalFailure : disconnectError,
+          );
+          this._controller?.error(disconnectError);
           this._controller = null;
         }
-        closeDriverIfOwned(error);
+        closeDriverIfOwned(disconnectError);
         this._lossNotifier.fire();
       } else {
         this._reconnecting = false;

@@ -131,6 +131,13 @@ export function wrapTransportError(message: string, cause: unknown): Error {
   if (PRESERVED_TRANSPORT_FAILURES.includes(name)) {
     error.name = name;
   }
+  const { stack: causeStack } = errorFields(cause);
+  if (typeof causeStack === "string" && causeStack.length > 0) {
+    const ownStack = typeof error.stack === "string" && error.stack.length > 0
+      ? `${error.stack}\n`
+      : "";
+    error.stack = `${ownStack}Caused by: ${causeStack}`;
+  }
   return error;
 }
 

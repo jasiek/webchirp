@@ -958,15 +958,23 @@ test("TD-BL-1 bounds a stalled initial FF21 startNotifications() by atTimeoutMs 
   }
 });
 
-test("TD-BL-1 reconnect preserves underlying GATT error type, cause and stack in diagnostics", async () => {
-  const dongle = makeTidradioBl1Dongle({
-    baud: 9600,
-    async onOperation(call) {
-      if (call.operation === "ff21:subscribe" && dongle.state.connections >= 2) {
-        throw new DOMException("FF21 permission denied", "SecurityError");
-      }
-    },
-  });
+test("TD-BL-1 reconnect preserves underlying GATT error type, cause and stack in diagnostics", async (t) => {
+  withNavigator(t, { bluetooth: { requestDevice() {} } });
+
+  const makeFailingDongle = () => {
+    const dongle = makeTidradioBl1Dongle({
+      baud: 9600,
+      async onOperation(call) {
+        if (call.operation === "ff21:subscribe" && dongle.state.connections >= 2) {
+          throw new DOMException("FF21 permission denied", "SecurityError");
+        }
+      },
+    });
+    return dongle;
+  };
+
+  // 1. Direct WebBluetoothSerialPort.reconfigure().
+  const dongle = makeFailingDongle();
   const port = new WebBluetoothSerialPort(dongle.device, {
     ...FAST_BL1_OPTIONS,
     reconnectTimeoutMs: 25,
@@ -987,6 +995,42 @@ test("TD-BL-1 reconnect preserves underlying GATT error type, cause and stack in
     },
   );
   await port.close();
+
+  // 2. BrowserSerialBridge.reconfigure() (mid-clone) and applyBaudRate()
+  // (clone-start): port-loss teardown must not overwrite the GATT failure with
+  // "Bluetooth serial port was closed." before the bridge wraps it.
+  for (const mode of ["reconfigure", "applyBaudRate"]) {
+    const bridgeDongle = makeFailingDongle();
+    const bridgePort = new WebBluetoothSerialPort(bridgeDongle.device, {
+      ...FAST_BL1_OPTIONS,
+      reconnectTimeoutMs: 25,
+      reconnectIntervalMs: 5,
+    });
+    const bridge = new BrowserSerialBridge({
+      createWebBluetoothSerial: () => ({ requestPort: async () => bridgePort }),
+    });
+    bridge.setPreferredTransport("webbluetooth");
+    t.after(() => bridge.close());
+    let lostCount = 0;
+    bridge.onPortLost = () => { lostCount += 1; };
+    await bridge.open(9600);
+    await assert.rejects(
+      mode === "reconfigure"
+        ? bridge.reconfigure({ baudRate: 115200 })
+        : bridge.applyBaudRate(115200),
+      (error) => {
+        assert.doesNotMatch(error.message, /port was closed/);
+        assert.match(error.message, /SecurityError: FF21 permission denied/);
+        assert.equal(error.cause?.name, "SecurityError");
+        assert.equal(error.cause?.cause?.name, "SecurityError");
+        const details = errorDetails(error);
+        assert.match(details, /SecurityError: FF21 permission denied/);
+        assert.match(details, /Caused by:/);
+        return true;
+      },
+    );
+    assert.equal(lostCount, 1);
+  }
 });
 
 test("TD-BL-1 fake gates FF01 and FF21 notifications on per-connection startNotifications()", async () => {
@@ -1377,6 +1421,40 @@ test("TD-BL-1 serializes early FF21 replies before FF22 write resolves, forces d
   await delayedPort.open({ baudRate: 115200 });
   assert.equal(delayedSupervision.state.connections, 2);
   assert.equal(delayedSupervision.state.activeBaud, 115200);
+
+  // 2b. AT+RST takes effect and rejects its write while gattserverdisconnected
+  // arrives >50 ms later (within disconnectTimeoutMs): _reconnectAfterReset
+  // waits out the configured window instead of treating the link as still live.
+  const delayedDropAfterReject = makeTidradioBl1Dongle({
+    baud: 9600,
+    onAtCommand(cmd, { state, device }) {
+      if (cmd !== "AT+RST") return false;
+      state.activeBaud = state.storedBaud;
+      setTimeout(() => {
+        if (device.gatt.connected) {
+          device.gatt.connected = false;
+          device.emit("gattserverdisconnected", { target: device });
+        }
+      }, 80);
+      throw new DOMException("GATT operation failed because the device disconnected.", "NetworkError");
+    },
+  });
+  const delayedRejectPort = new WebBluetoothSerialPort(delayedDropAfterReject.device, {
+    ...FAST_BL1_OPTIONS,
+    disconnectTimeoutMs: 250,
+  });
+  const delayedRejectBridge = new BrowserSerialBridge({
+    createWebBluetoothSerial: () => ({ requestPort: async () => delayedRejectPort }),
+  });
+  delayedRejectBridge.setPreferredTransport("webbluetooth");
+  t.after(() => delayedRejectBridge.close());
+  let delayedRejectLosses = 0;
+  delayedRejectBridge.onPortLost = () => { delayedRejectLosses += 1; };
+  await delayedRejectBridge.open(9600);
+  await delayedRejectBridge.reconfigure({ baudRate: 115200 });
+  assert.equal(delayedRejectLosses, 0);
+  assert.equal(delayedDropAfterReject.state.connections, 2);
+  assert.equal(delayedDropAfterReject.state.activeBaud, 115200);
 
   // 3. A second WebBluetoothSerialPort wrapper on the same BluetoothDevice
   // cannot hijack an active port during its AT+RST reboot window, and an
