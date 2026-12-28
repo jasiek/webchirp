@@ -169,9 +169,12 @@ export function makeTidradioBl1Dongle({
     const char = makeEmitter({
       uuid: `0000${uuid}-0000-1000-8000-00805f9b34fb`,
       properties: { ...properties },
+      subscribed: false,
       async startNotifications() {
         assertCurrentCharacteristic(uuid, char);
         await record(`${uuid}:subscribe`);
+        assertCurrentCharacteristic(uuid, char);
+        char.subscribed = true;
         return char;
       },
       async writeValueWithResponse(bytes) {
@@ -198,7 +201,7 @@ export function makeTidradioBl1Dongle({
 
   function notifyChar(short, value) {
     const char = currentChars.get(short);
-    if (!char) return;
+    if (!char || !char.subscribed) return;
     char.value = value instanceof DataView ? value : new DataView(Uint8Array.from(value).buffer);
     char.emit("characteristicvaluechanged", { target: char });
   }

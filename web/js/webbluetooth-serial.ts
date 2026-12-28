@@ -476,6 +476,7 @@ export class WebBluetoothSerialPort implements SerialTransport {
 
       const deadline = Date.now() + Math.max(0, reconnectTimeoutMs);
       let lastError: unknown = null;
+      let lastSubstantiveError: unknown = null;
       while (!signal.aborted) {
         let attemptCancelled = false;
         const onTimeout = () => {
@@ -525,6 +526,7 @@ export class WebBluetoothSerialPort implements SerialTransport {
           reconnected = true;
           return;
         } catch (error) {
+          const timedOut = attemptCancelled;
           attemptCancelled = true;
           this._rx?.removeEventListener("characteristicvaluechanged", this._onValue);
           driver.close?.();
@@ -533,21 +535,48 @@ export class WebBluetoothSerialPort implements SerialTransport {
             throw error;
           }
           lastError = error;
+          if (!timedOut) {
+            lastSubstantiveError = error;
+          }
           disconnectIfOwned();
           const remaining = deadline - Date.now();
           if (remaining <= 0) {
             break;
           }
-          await delayWithAbort(Math.min(reconnectIntervalMs, remaining), signal);
+          const pause = Math.min(reconnectIntervalMs, remaining);
+          if (pause >= remaining && pause > 0) {
+            break;
+          }
+          await delayWithAbort(pause, signal);
+          if (Date.now() >= deadline) {
+            break;
+          }
         }
       }
       if (signal.aborted) {
         throw new Error("Bluetooth serial port was closed.");
       }
-      const detail = errorFields(lastError).message;
-      throw new Error(
+      const causeError = lastSubstantiveError ?? lastError;
+      const causeFields = errorFields(causeError);
+      const causeName = typeof causeFields.name === "string" && causeFields.name ? causeFields.name : "";
+      const causeMessage = typeof causeFields.message === "string" ? causeFields.message : "";
+      const detail = causeName && causeName !== "Error" && causeMessage
+        ? `${causeName}: ${causeMessage}`
+        : (causeMessage || causeName);
+      const wrapped = new Error(
         `Bluetooth adapter did not reconnect after resetting${detail ? `: ${detail}` : "."}`,
+        causeError ? { cause: causeError } : undefined,
       );
+      if (causeName && causeName !== "Error") {
+        wrapped.name = causeName;
+      }
+      if (typeof causeFields.stack === "string" && causeFields.stack.length > 0) {
+        const ownStack = typeof wrapped.stack === "string" && wrapped.stack.length > 0
+          ? `${wrapped.stack}\n`
+          : "";
+        wrapped.stack = `${ownStack}Caused by: ${causeFields.stack}`;
+      }
+      throw wrapped;
     } finally {
       this._onResetDisconnect = null;
       if (!reconnected && !preservedLiveLink && !signal.aborted) {

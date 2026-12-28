@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { BrowserSerialBridge } from "../../web/js/serial.ts";
+import { errorDetails } from "../../web/js/error-details.ts";
 import { isPortSelectionCancelled } from "../../web/js/serial-errors.ts";
 import { WebBluetoothSerialPort, createWebBluetoothSerial } from "../../web/js/webbluetooth-serial.ts";
 import { bt1adDriver } from "../../web/js/webbluetooth/bt-1ad.ts";
@@ -658,6 +659,8 @@ test("TD-BL-1 preserves live link and original error when AT+RST fails without d
   assert.equal(dongle.device.gatt.connected, true);
   assert.equal(bridge.port, port);
   assert.equal(bridge.baudRate, 9600);
+  assert.equal(dongle.state.activeBaud, 9600);
+  assert.equal(dongle.state.storedBaud, 9600, "rollback must restore persisted baud in flash");
   // Live FF01/FF02 streams remain usable after rollback.
   await bridge.writeBytes([0x42]);
   assert.deepEqual(await bridge.readBytes(1, 500), [0x42]);
@@ -953,4 +956,57 @@ test("TD-BL-1 bounds a stalled initial FF21 startNotifications() by atTimeoutMs 
   for (const char of dongle2.allCharacteristics) {
     assert.equal(char.listenerCount("characteristicvaluechanged"), 0);
   }
+});
+
+test("TD-BL-1 reconnect preserves underlying GATT error type, cause and stack in diagnostics", async () => {
+  const dongle = makeTidradioBl1Dongle({
+    baud: 9600,
+    async onOperation(call) {
+      if (call.operation === "ff21:subscribe" && dongle.state.connections >= 2) {
+        throw new DOMException("FF21 permission denied", "SecurityError");
+      }
+    },
+  });
+  const port = new WebBluetoothSerialPort(dongle.device, {
+    ...FAST_BL1_OPTIONS,
+    reconnectTimeoutMs: 25,
+    reconnectIntervalMs: 5,
+  });
+  await port.open({ baudRate: 9600 });
+  await assert.rejects(
+    port.reconfigure({ baudRate: 115200 }),
+    (error) => {
+      assert.equal(error.name, "SecurityError");
+      assert.match(error.message, /SecurityError: FF21 permission denied/);
+      assert.equal(error.cause?.name, "SecurityError");
+      assert.equal(error.cause?.message, "FF21 permission denied");
+      const details = errorDetails(error);
+      assert.match(details, /FF21 permission denied/);
+      assert.match(details, /Caused by:/);
+      return true;
+    },
+  );
+  await port.close();
+});
+
+test("TD-BL-1 fake gates FF01 and FF21 notifications on per-connection startNotifications()", async () => {
+  const dongle = makeTidradioBl1Dongle({ baud: 115200 });
+  await dongle.device.gatt.connect();
+  let rxEvents = 0;
+  let atEvents = 0;
+  dongle.rx.addEventListener("characteristicvaluechanged", () => { rxEvents += 1; });
+  dongle.atReply.addEventListener("characteristicvaluechanged", () => { atEvents += 1; });
+
+  dongle.notify(Uint8Array.of(0x01));
+  dongle.notifyAt("+BAUD: 115200bps\r\nOK");
+  assert.equal(rxEvents, 0, "FF01 must stay silent before startNotifications()");
+  assert.equal(atEvents, 0, "FF21 must stay silent before startNotifications()");
+
+  await dongle.rx.startNotifications();
+  await dongle.atReply.startNotifications();
+  dongle.notify(Uint8Array.of(0x02));
+  dongle.notifyAt("+BAUD: 115200bps\r\nOK");
+  assert.equal(rxEvents, 1);
+  assert.equal(atEvents, 1);
+  dongle.device.gatt.disconnect();
 });

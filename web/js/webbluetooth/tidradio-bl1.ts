@@ -101,6 +101,7 @@ class TidradioBl1Protocol implements BluetoothSerialProtocol {
   _atAttached: boolean;
   _atSubscribed: boolean;
   _confirmedBaud: number | null;
+  _pendingStoredBaud: number | null;
   _onAtValue: (event: Event) => void;
 
   // Retain discovered characteristics without changing the dongle during probing.
@@ -135,6 +136,7 @@ class TidradioBl1Protocol implements BluetoothSerialProtocol {
     this._atAttached = false;
     this._atSubscribed = false;
     this._confirmedBaud = null;
+    this._pendingStoredBaud = null;
     this._onAtValue = (event: Event) => {
       const value = (event.target as BluetoothRemoteGATTCharacteristic).value;
       if (!value) return;
@@ -327,18 +329,22 @@ class TidradioBl1Protocol implements BluetoothSerialProtocol {
   }
 
   // Subscribe to FF21, skip rebooting when the dongle's confirmed rate already
-  // matches, otherwise store the code, reboot with AT+RST, reconnect, and verify.
+  // matches (restoring any unapplied persisted rate from a failed reset),
+  // otherwise store the code, reboot with AT+RST, reconnect, and verify.
   async configure(
     options: SerialOpenOptions,
     _previous: SerialOpenOptions | null,
     context: BluetoothConfigureContext,
   ): Promise<void> {
-    if (this._confirmedBaud === options.baudRate) return;
     const code = TD_BL1_BAUD_CODES[options.baudRate];
     if (code === undefined) {
       throw new Error(
         `TIDRADIO TD-BL-1 supports ${SUPPORTED_BAUD_LIST} baud (got ${options.baudRate}).`,
       );
+    }
+    if (this._confirmedBaud === options.baudRate
+      && (this._pendingStoredBaud === null || this._pendingStoredBaud === options.baudRate)) {
+      return;
     }
     if (!this._atSubscribed) {
       await this._subscribeAtReply(context.signal);
@@ -346,13 +352,23 @@ class TidradioBl1Protocol implements BluetoothSerialProtocol {
     if (this._confirmedBaud === null) {
       const currentBaud = await this._queryBaud(context.signal);
       this._confirmedBaud = currentBaud;
-      if (currentBaud === options.baudRate) return;
+      if (currentBaud === options.baudRate) {
+        // A prior AT+BAUD= whose AT+RST failed without disconnecting still
+        // left a different rate persisted in flash; restore the rolled-back
+        // code without rebooting since the active UART rate already matches.
+        if (this._pendingStoredBaud !== null && this._pendingStoredBaud !== options.baudRate) {
+          await this._writeAtOnly(`AT+BAUD=${code}`, context.signal);
+          this._pendingStoredBaud = null;
+        }
+        return;
+      }
     }
 
     // Clear the confirmed rate before changing it so a rollback after a partial
     // failure re-queries the dongle instead of trusting stale port options.
     this._confirmedBaud = null;
     await this._writeAtOnly(`AT+BAUD=${code}`, context.signal);
+    this._pendingStoredBaud = options.baudRate;
     await context.delay(this.baudWriteDelayMs);
     await context.reconnectAfterReset(
       // Let AT+RST write failures propagate: WebBluetoothSerialPort suppresses
@@ -389,6 +405,8 @@ class TidradioBl1Protocol implements BluetoothSerialProtocol {
         reconnectTimeoutMs: this.reconnectTimeoutMs,
       },
     );
+    // The dongle rebooted, so any previously staged AT+BAUD= has now taken effect.
+    this._pendingStoredBaud = null;
 
     const verifiedBaud = await this._queryBaud(context.signal);
     this._confirmedBaud = verifiedBaud;
