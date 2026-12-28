@@ -154,7 +154,25 @@ export function makeTidradioBl1Dongle({
   };
   const omitted = new Set(omitCharacteristics);
   let device;
+  let activeConnectionToken = null;
+  let inFlightConnectionToken = null;
+  let currentService = null;
   let currentChars = new Map();
+
+  function assertConnected() {
+    if (!device.gatt.connected) {
+      throw new DOMException("GATT Server is disconnected.", "NetworkError");
+    }
+  }
+
+  function assertCurrentService(service) {
+    if (!device.gatt.connected || currentService !== service) {
+      throw new DOMException(
+        "GATT service is no longer valid for the active connection.",
+        "NetworkError",
+      );
+    }
+  }
 
   function assertCurrentCharacteristic(uuid, char) {
     if (!device.gatt.connected || currentChars.get(uuid) !== char) {
@@ -172,18 +190,26 @@ export function makeTidradioBl1Dongle({
       subscribed: false,
       async startNotifications() {
         assertCurrentCharacteristic(uuid, char);
-        await record(`${uuid}:subscribe`);
-        assertCurrentCharacteristic(uuid, char);
+        if (!char.properties.notify && !char.properties.indicate) {
+          throw new DOMException(`GATT characteristic ${uuid} does not support notifications.`, "NotSupportedError");
+        }
+        await record(`${uuid}:subscribe`, null, () => assertCurrentCharacteristic(uuid, char));
         char.subscribed = true;
         return char;
       },
       async writeValueWithResponse(bytes) {
         assertCurrentCharacteristic(uuid, char);
-        await record(`${uuid}:response`, bytes);
+        if (!char.properties.write) {
+          throw new DOMException(`GATT characteristic ${uuid} does not support write with response.`, "NotSupportedError");
+        }
+        await record(`${uuid}:response`, bytes, () => assertCurrentCharacteristic(uuid, char));
       },
       async writeValueWithoutResponse(bytes) {
         assertCurrentCharacteristic(uuid, char);
-        await record(`${uuid}:command`, bytes);
+        if (!char.properties.writeWithoutResponse) {
+          throw new DOMException(`GATT characteristic ${uuid} does not support write without response.`, "NotSupportedError");
+        }
+        await record(`${uuid}:command`, bytes, () => assertCurrentCharacteristic(uuid, char));
       },
     });
     allCharacteristics.push(char);
@@ -197,6 +223,16 @@ export function makeTidradioBl1Dongle({
     if (!omitted.has("ff22")) map.set("ff22", makeChar("ff22", atProperties));
     if (!omitted.has("ff21")) map.set("ff21", makeChar("ff21", atReplyProperties));
     currentChars = map;
+    const service = {
+      async getCharacteristic(uuid) {
+        assertCurrentService(service);
+        const short = uuid.slice(4, 8);
+        await record(`characteristic:${short}`, null, () => assertCurrentService(service));
+        if (!currentChars.has(short)) throw new DOMException("Missing characteristic", "NotFoundError");
+        return currentChars.get(short);
+      },
+    };
+    currentService = service;
   }
 
   function notifyChar(short, value) {
@@ -244,14 +280,30 @@ export function makeTidradioBl1Dongle({
     }
   }
 
-  async function record(operation, bytes) {
+  async function record(operation, bytes, assertStillValid = null) {
     const call = {
       operation,
       ...(bytes ? { bytes: Array.from(bytes) } : {}),
       ...(operation.startsWith("ff22:") && bytes ? { text: decoder.decode(bytes) } : {}),
     };
+    const connectionToken = operation !== "connect" ? activeConnectionToken : null;
+    if (connectionToken !== null && inFlightConnectionToken === connectionToken) {
+      throw new DOMException("GATT operation already in progress.", "NetworkError");
+    }
+    if (connectionToken !== null) {
+      inFlightConnectionToken = connectionToken;
+    }
     calls.push(call);
-    await onOperation(call);
+    try {
+      await onOperation(call);
+    } finally {
+      if (connectionToken !== null && inFlightConnectionToken === connectionToken) {
+        inFlightConnectionToken = null;
+      }
+    }
+    if (assertStillValid) {
+      assertStillValid();
+    }
     if (echo && bytes && /^ff02:(command|response)$/.test(operation)) {
       setImmediate(() => {
         if (device.gatt.connected) notify(new DataView(Uint8Array.from(call.bytes).buffer));
@@ -262,32 +314,30 @@ export function makeTidradioBl1Dongle({
     }
   }
 
-  const service = {
-    async getCharacteristic(uuid) {
-      const short = uuid.slice(4, 8);
-      await record(`characteristic:${short}`);
-      if (!currentChars.has(short)) throw new DOMException("Missing characteristic", "NotFoundError");
-      return currentChars.get(short);
-    },
-  };
-
   device = makeEmitter({
     name: "TIDRADIO KIT",
     gatt: {
       connected: false,
       async connect() {
         await record("connect");
+        if (this.connected) {
+          return this;
+        }
         if (state.connections > 0 && state.remainingReconnectFailures > 0) {
           state.remainingReconnectFailures -= 1;
           throw new DOMException("Connection failed while rebooting.", "NetworkError");
         }
         state.connections += 1;
         this.connected = true;
+        activeConnectionToken = Symbol("ble-connection");
+        inFlightConnectionToken = null;
         buildSessionCharacteristics();
         return this;
       },
       async getPrimaryService(uuid) {
-        await record(`service:${uuid}`);
+        assertConnected();
+        const service = currentService;
+        await record(`service:${uuid}`, null, () => assertCurrentService(service));
         if (uuid !== "0000ff00-0000-1000-8000-00805f9b34fb") {
           throw new DOMException("Missing service", "NotFoundError");
         }
@@ -297,6 +347,9 @@ export function makeTidradioBl1Dongle({
         calls.push({ operation: "disconnect" });
         if (this.connected) {
           this.connected = false;
+          activeConnectionToken = null;
+          inFlightConnectionToken = null;
+          currentService = null;
           device.emit("gattserverdisconnected", { target: device });
         }
       },

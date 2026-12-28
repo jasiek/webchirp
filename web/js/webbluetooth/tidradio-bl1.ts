@@ -58,19 +58,41 @@ interface TidradioBl1Characteristics {
 
 interface AtWaiter {
   check: () => void;
-  fail: (error: Error) => void;
+  fail: (error: unknown) => void;
+}
+
+// Read the Error attached when a session or reconnect attempt aborts, falling
+// back to the intentional-close message when no Error reason was supplied.
+function signalAbortError(signal: AbortSignal): Error {
+  return signal.reason instanceof Error
+    ? signal.reason
+    : new Error("Bluetooth serial port was closed.");
 }
 
 // Discover and validate all four TD-BL-1 UART and AT characteristics on FF00.
-// Shared by probe() and post-reset rebind() so both enforce the exact profile.
+// Shared by probe() and post-reset rebind() so both enforce the exact profile,
+// checking any attempt AbortSignal after each step so a timed-out reconnect
+// stops before touching a superseded GATT connection.
 async function discoverCharacteristics(
   server: BluetoothRemoteGATTServer,
+  signal?: AbortSignal,
 ): Promise<TidradioBl1Characteristics | null> {
+  const checkAborted = () => {
+    if (signal?.aborted) {
+      throw signalAbortError(signal);
+    }
+  };
+  checkAborted();
   const service = await server.getPrimaryService(SERVICE);
+  checkAborted();
   const tx = await service.getCharacteristic(TX);
+  checkAborted();
   const rx = await service.getCharacteristic(RX);
+  checkAborted();
   const at = await service.getCharacteristic(AT);
+  checkAborted();
   const atReply = await service.getCharacteristic(AT_REPLY);
+  checkAborted();
   if (!(tx.properties.writeWithoutResponse || tx.properties.write)
     || !rx.properties.notify
     || !at.properties.write
@@ -138,6 +160,7 @@ class TidradioBl1Protocol implements BluetoothSerialProtocol {
     this._confirmedBaud = null;
     this._pendingStoredBaud = null;
     this._onAtValue = (event: Event) => {
+      if (!this._atWaiter) return;
       const value = (event.target as BluetoothRemoteGATTCharacteristic).value;
       if (!value) return;
       // Copy the exact DataView window and strip NUL padding the dongle adds.
@@ -145,7 +168,7 @@ class TidradioBl1Protocol implements BluetoothSerialProtocol {
       const text = this._decoder.decode(bytes).replace(/\0+/g, "");
       if (!text) return;
       this._atBuffer += text;
-      this._atWaiter?.check();
+      this._atWaiter.check();
     };
   }
 
@@ -166,7 +189,7 @@ class TidradioBl1Protocol implements BluetoothSerialProtocol {
     if (!Number.isInteger(options.baudRate)
       || !Object.prototype.hasOwnProperty.call(TD_BL1_BAUD_CODES, options.baudRate)) {
       throw new Error(
-        `TIDRADIO TD-BL-1 supports ${SUPPORTED_BAUD_LIST} baud (got ${options.baudRate}).`,
+        `Unsupported baud rate ${options.baudRate} for TIDRADIO TD-BL-1 (supports ${SUPPORTED_BAUD_LIST} baud).`,
       );
     }
     if ((options.dataBits ?? 8) !== 8 || (options.stopBits ?? 1) !== 1
@@ -181,8 +204,9 @@ class TidradioBl1Protocol implements BluetoothSerialProtocol {
   // and close AbortSignal so a stalled write cannot hang open() or close().
   _sendAtCommand(command: string, signal: AbortSignal): Promise<string> {
     if (signal.aborted) {
-      return Promise.reject(new Error("Bluetooth serial port was closed."));
+      return Promise.reject(signalAbortError(signal));
     }
+    this._atWaiter?.fail(new Error("Superseded by a newer AT command."));
     this._atBuffer = "";
     let replyText: string | null = null;
     let writeDone = false;
@@ -192,8 +216,9 @@ class TidradioBl1Protocol implements BluetoothSerialProtocol {
         clearTimeout(timer);
         signal.removeEventListener("abort", onAbort);
         if (this._atWaiter === waiter) this._atWaiter = null;
+        this._atBuffer = "";
       };
-      const fail = (error: Error) => {
+      const fail = (error: unknown) => {
         if (settled) return;
         settled = true;
         cleanup();
@@ -206,7 +231,7 @@ class TidradioBl1Protocol implements BluetoothSerialProtocol {
         resolve(replyText);
       };
       const onAbort = () => {
-        fail(new Error("Bluetooth serial port was closed."));
+        fail(signalAbortError(signal));
       };
       const waiter: AtWaiter = {
         check: () => {
@@ -214,14 +239,15 @@ class TidradioBl1Protocol implements BluetoothSerialProtocol {
           if (match) {
             replyText = match[1].trim();
             tryResolve();
-          } else if (/ERROR/i.test(this._atBuffer)) {
+          } else if (/\bERROR\b/i.test(this._atBuffer)) {
             fail(new Error(`TIDRADIO TD-BL-1 rejected ${command}: ${this._atBuffer.trim()}`));
           }
         },
         fail,
       };
       const timer = setTimeout(() => {
-        fail(new Error(`TIDRADIO TD-BL-1 timed out waiting for reply to ${command}.`));
+        const partial = this._atBuffer ? ` (received ${JSON.stringify(this._atBuffer)})` : "";
+        fail(new Error(`TIDRADIO TD-BL-1 timed out waiting for reply to ${command}${partial}.`));
       }, this.atTimeoutMs);
       signal.addEventListener("abort", onAbort, { once: true });
       this._atWaiter = waiter;
@@ -232,7 +258,7 @@ class TidradioBl1Protocol implements BluetoothSerialProtocol {
           tryResolve();
         },
         (error) => {
-          fail(error instanceof Error ? error : new Error(String(error)));
+          fail(error);
         },
       );
     });
@@ -247,7 +273,7 @@ class TidradioBl1Protocol implements BluetoothSerialProtocol {
   ): Promise<T> {
     if (signal.aborted) {
       operation.catch(() => {});
-      return Promise.reject(new Error("Bluetooth serial port was closed."));
+      return Promise.reject(signalAbortError(signal));
     }
     return new Promise<T>((resolve, reject) => {
       let settled = false;
@@ -255,13 +281,13 @@ class TidradioBl1Protocol implements BluetoothSerialProtocol {
         clearTimeout(timer);
         signal.removeEventListener("abort", onAbort);
       };
-      const fail = (error: Error) => {
+      const fail = (error: unknown) => {
         if (settled) return;
         settled = true;
         cleanup();
         reject(error);
       };
-      const onAbort = () => fail(new Error("Bluetooth serial port was closed."));
+      const onAbort = () => fail(signalAbortError(signal));
       const timer = setTimeout(() => fail(new Error(timeoutMessage)), this.atTimeoutMs);
       signal.addEventListener("abort", onAbort, { once: true });
       operation.then(
@@ -271,7 +297,7 @@ class TidradioBl1Protocol implements BluetoothSerialProtocol {
           cleanup();
           resolve(value);
         },
-        (error) => fail(error instanceof Error ? error : new Error(String(error))),
+        (error) => fail(error),
       );
     });
   }
@@ -302,7 +328,8 @@ class TidradioBl1Protocol implements BluetoothSerialProtocol {
       this._atSubscribed = true;
     } catch (error) {
       cancelled = true;
-      this._detachAtReply();
+      if (this.atReply === atReply) this._detachAtReply();
+      else atReply.removeEventListener("characteristicvaluechanged", this._onAtValue);
       throw error;
     }
   }
@@ -339,60 +366,78 @@ class TidradioBl1Protocol implements BluetoothSerialProtocol {
     const code = TD_BL1_BAUD_CODES[options.baudRate];
     if (code === undefined) {
       throw new Error(
-        `TIDRADIO TD-BL-1 supports ${SUPPORTED_BAUD_LIST} baud (got ${options.baudRate}).`,
+        `Unsupported baud rate ${options.baudRate} for TIDRADIO TD-BL-1 (supports ${SUPPORTED_BAUD_LIST} baud).`,
       );
     }
     if (this._confirmedBaud === options.baudRate
       && (this._pendingStoredBaud === null || this._pendingStoredBaud === options.baudRate)) {
+      this._pendingStoredBaud = null;
       return;
     }
     if (!this._atSubscribed) {
       await this._subscribeAtReply(context.signal);
     }
     if (this._confirmedBaud === null) {
-      const currentBaud = await this._queryBaud(context.signal);
-      this._confirmedBaud = currentBaud;
-      if (currentBaud === options.baudRate) {
-        // A prior AT+BAUD= whose AT+RST failed without disconnecting still
-        // left a different rate persisted in flash; restore the rolled-back
-        // code without rebooting since the active UART rate already matches.
-        if (this._pendingStoredBaud !== null && this._pendingStoredBaud !== options.baudRate) {
-          await this._writeAtOnly(`AT+BAUD=${code}`, context.signal);
-          this._pendingStoredBaud = null;
-        }
-        return;
+      this._confirmedBaud = await this._queryBaud(context.signal);
+    }
+    if (this._confirmedBaud === options.baudRate) {
+      // A prior AT+BAUD= whose reset or post-reset verification failed still
+      // left a different rate persisted in flash; restore the rolled-back code
+      // without rebooting since the active UART rate already matches.
+      if (this._pendingStoredBaud !== null && this._pendingStoredBaud !== options.baudRate) {
+        await this._writeAtOnly(`AT+BAUD=${code}`, context.signal);
       }
+      this._pendingStoredBaud = null;
+      return;
     }
 
     // Clear the confirmed rate before changing it so a rollback after a partial
-    // failure re-queries the dongle instead of trusting stale port options.
+    // failure re-queries the dongle instead of trusting stale port options, and
+    // mark flash dirty before sending AT+BAUD= in case a timed-out write still
+    // lands on the dongle.
     this._confirmedBaud = null;
-    await this._writeAtOnly(`AT+BAUD=${code}`, context.signal);
     this._pendingStoredBaud = options.baudRate;
+    await this._writeAtOnly(`AT+BAUD=${code}`, context.signal);
     await context.delay(this.baudWriteDelayMs);
     await context.reconnectAfterReset(
       // Let AT+RST write failures propagate: WebBluetoothSerialPort suppresses
       // a rejection only when the expected GATT disconnect follows, and keeps
       // the live subscriptions intact for rollback if the write failed locally.
       () => this.at.writeValueWithResponse(this._encoder.encode("AT+RST\r\n")),
-      async (server) => {
-        const chars = await discoverCharacteristics(server);
-        if (context.signal.aborted) {
-          throw new Error("Bluetooth serial port was closed.");
+      async (server, attemptSignal) => {
+        const chars = await discoverCharacteristics(server, attemptSignal);
+        if (attemptSignal.aborted) {
+          throw signalAbortError(attemptSignal);
         }
         if (!chars) {
           throw new Error("TIDRADIO TD-BL-1 characteristics were missing after reset.");
         }
+        const atReply = chars.atReply;
+        this._detachAtReply();
         this.tx = chars.tx;
         this.rx = chars.rx;
         this.at = chars.at;
-        this.atReply = chars.atReply;
+        this.atReply = atReply;
         this._attachAtReply();
+        const subscribePromise = atReply.startNotifications();
+        void subscribePromise.then(
+          () => {
+            if (attemptSignal.aborted || this.atReply !== atReply) {
+              if (this.atReply === atReply) this._detachAtReply();
+              else atReply.removeEventListener("characteristicvaluechanged", this._onAtValue);
+            }
+          },
+          () => {},
+        );
         try {
-          await this.atReply.startNotifications();
+          await subscribePromise;
+          if (attemptSignal.aborted) {
+            throw signalAbortError(attemptSignal);
+          }
           this._atSubscribed = true;
         } catch (error) {
-          this._detachAtReply();
+          if (this.atReply === atReply) this._detachAtReply();
+          else atReply.removeEventListener("characteristicvaluechanged", this._onAtValue);
           throw error;
         }
         return this.rx;
@@ -405,8 +450,6 @@ class TidradioBl1Protocol implements BluetoothSerialProtocol {
         reconnectTimeoutMs: this.reconnectTimeoutMs,
       },
     );
-    // The dongle rebooted, so any previously staged AT+BAUD= has now taken effect.
-    this._pendingStoredBaud = null;
 
     const verifiedBaud = await this._queryBaud(context.signal);
     this._confirmedBaud = verifiedBaud;
@@ -415,13 +458,17 @@ class TidradioBl1Protocol implements BluetoothSerialProtocol {
         `TIDRADIO TD-BL-1 reported ${verifiedBaud} baud after switching to ${options.baudRate} baud.`,
       );
     }
+    this._pendingStoredBaud = null;
   }
 
   // Twenty bytes fits the default ATT MTU (23 - 3). Write without response is
   // verified faster on FF02; fall back to acknowledged writes if needed.
-  async write(bytes: Uint8Array): Promise<void> {
+  async write(bytes: Uint8Array, signal?: AbortSignal): Promise<void> {
     const withoutResponse = this.tx.properties.writeWithoutResponse;
     for (let offset = 0; offset < bytes.length; offset += 20) {
+      if (signal?.aborted) {
+        throw signalAbortError(signal);
+      }
       const chunk = bytes.slice(offset, offset + 20);
       if (withoutResponse) await this.tx.writeValueWithoutResponse(chunk);
       else await this.tx.writeValueWithResponse(chunk);
@@ -451,9 +498,9 @@ export const tidradioBl1Driver: BluetoothSerialDriver = {
   optionalServices: [SERVICE],
   // Match the complete UART + AT GATT profile, never the advertised name.
   // Only missing attributes mean a mismatch; link/permission failures propagate.
-  async probe(server: BluetoothRemoteGATTServer, options?: TidradioBl1Options) {
+  async probe(server: BluetoothRemoteGATTServer, options?: TidradioBl1Options, signal?: AbortSignal) {
     try {
-      const chars = await discoverCharacteristics(server);
+      const chars = await discoverCharacteristics(server, signal);
       if (!chars) return null;
       return new TidradioBl1Protocol(chars, options);
     } catch (error) {
