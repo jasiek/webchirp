@@ -1364,6 +1364,47 @@ test("a country-filtered directory is also queryable on a location alone", async
   assert.equal(countrySelect(dom).value, "", "no country was chosen");
 });
 
+test("a location with the range cleared is not a search until a range or a country bounds it", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { dom, log } = buildHarness();
+  const calls = installFetch([
+    { match: "/przemienniki/meta", body: META_JSON },
+    { match: "/przemienniki", body: "<rxf><perspective>repeater</perspective></rxf>" },
+  ]);
+  await dispatch(dom.channelImportPrzemiennikiEl, "click");
+  const latitude = fieldByName(dom, "latitude");
+  latitude.value = "52.2297";
+  await dispatch(latitude, "input");
+  const longitude = fieldByName(dom, "longitude");
+  longitude.value = "21.0122";
+  await dispatch(longitude, "input");
+  const radius = fieldByName(dom, "radius");
+  radius.value = "";
+  await dispatch(radius, "input");
+  // Past the shell's preview debounce (PREVIEW_QUERY_DEBOUNCE_MS), so the
+  // caption shows what the settled form gets.
+  t.mock.timers.tick(600);
+  await flush();
+
+  // Coordinates without a range bound nothing: the directory sends the whole
+  // of itself, as it does for no filter at all.
+  assert.equal(dom.repeaterQuerySubmitEl.disabled, true);
+  assert.match(dom.repeaterQuerySubmitEl.title, /Set a range or choose a country/);
+  assert.match(previewCaption(dom).textContent, /Set a range or choose a country/);
+
+  // The check behind the gate: a submit that gets past it is refused before
+  // any request, as form input the user can fix.
+  await dispatch(dom.repeaterQueryFormEl, "submit");
+  assert.match(log.rejected.join("\n"), /Set a range or choose a country/);
+  assert.deepEqual(log.errors, []);
+  assert.deepEqual(calls.filter((call) => !call.url.includes("/meta")), [], "nothing but the dictionary was fetched");
+
+  // A country bounds the search on its own, range or not.
+  await chooseCountry(dom, "PL");
+  assert.equal(dom.repeaterQuerySubmitEl.disabled, false);
+  assert.equal(dom.repeaterQuerySubmitEl.title, "");
+});
+
 test("an RSGB query fans out over the squares and inserts the matching repeaters", async () => {
   const { dom, log, table } = buildHarness();
   installGeolocation(LONDON);
@@ -2740,6 +2781,35 @@ test("while a preview waits for the bot check, the map and the button say so", a
   await flush();
   assert.equal(previewCaption(dom).textContent, "1 in range");
   assert.deepEqual(previewCalls(calls, "/repeaterbook").map((call) => call.init.headers["CF-Turnstile-Response"]), ["token-a"]);
+});
+
+test("with a location but no range, the caption follows the bot check as the button does", async () => {
+  const { dom } = buildHarness({ turnstileSiteKey: TURNSTILE_TEST_SITE_KEY });
+  const turnstile = installManualTurnstile();
+  installFetch([
+    { match: "/repeaterbook/meta", body: META_JSON },
+    { match: "/repeaterbook", body: REPEATERBOOK_RXF },
+  ]);
+  await dispatch(dom.channelImportRepeaterbookEl, "click");
+  // The country bounds the search, so the form can be submitted once the bot
+  // check passes; with the Range box cleared the map has nothing to preview,
+  // and the caption under it is the button's reason, as with no location.
+  await chooseCountry(dom, "PL");
+  await setPreviewPosition(dom);
+  await editField(dom, "radius", "");
+  await afterPreviewQuery();
+  await flush();
+  assert.deepEqual(submitState(dom), { disabled: true, title: CHECKING, caption: CHECKING });
+
+  turnstile.interactive();
+  assert.deepEqual(submitState(dom), { disabled: true, title: TICK_THE_BOX, caption: TICK_THE_BOX });
+  turnstile.ticked();
+  assert.deepEqual(submitState(dom), { disabled: true, title: CHECKING, caption: CHECKING });
+  turnstile.issue("token-a");
+  assert.deepEqual(submitState(dom), { disabled: false, title: "", caption: "" });
+  const expired = "The bot check expired; checking again...";
+  turnstile.expires();
+  assert.deepEqual(submitState(dom), { disabled: true, title: expired, caption: expired });
 });
 
 // No usable frequency: the import reports it as a frequency skip.

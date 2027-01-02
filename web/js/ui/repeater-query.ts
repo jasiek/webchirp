@@ -233,7 +233,7 @@ export function createRepeaterQuery(ctx: UiContext) {
     }
     if (previewProgressGeneration === previewGeneration) {
       showPreviewProgress();
-    } else if (online && state.currentHeaders.length && !collectValues().position) {
+    } else if (unplacedCaptionGeneration === previewGeneration) {
       showUnplacedCaption();
     }
   }
@@ -421,6 +421,12 @@ export function createRepeaterQuery(ctx: UiContext) {
   // The generation of the preview whose wait the caption is showing, so a
   // change in the gate can redraw it; -1 when no preview is waiting to be drawn.
   let previewProgressGeneration = -1;
+  // The generation whose caption showUnplacedCaption() drew -- no position, or
+  // no range to preview -- so a change in the gate can redraw it too. Drawing
+  // it is the last thing that generation does, and every other caption is
+  // drawn under a generation of its own, so the two match only while it is
+  // the caption on screen.
+  let unplacedCaptionGeneration = -1;
 
   // Caption a preview still on its way: with where the bot check stands while
   // its request waits on one, plainly loading otherwise.
@@ -467,9 +473,11 @@ export function createRepeaterQuery(ctx: UiContext) {
     // null is the sources' "there was nothing to ask" — a blank, zero or
     // negative radius. Reporting it as an empty answer would caption the map
     // "0 in range" and log a successful zero-result preview, when in fact no
-    // directory was contacted and the form simply is not filled in yet.
+    // directory was contacted and the form simply is not filled in yet. A form
+    // that also cannot be submitted (a location with no range bounds no
+    // search) says why under the map, as one with no location does.
     if (!result) {
-      positionField?.setMarkers([], "off");
+      showUnplacedCaption();
       return;
     }
     positionField?.setMarkers(result.points, "ok", {
@@ -483,15 +491,16 @@ export function createRepeaterQuery(ctx: UiContext) {
     log.logDebug(`${source.actionLabel.toUpperCase()} PREVIEW ${result.points.length} repeater(s)${result.truncated ? " (area clipped)" : ""}${result.unsupported ? `, ${result.unsupported} unsupported` : ""}${result.unmapped ? `, ${result.unmapped} unmapped` : ""}`);
   }
 
-  // No position is not a failed preview, it is a form not yet filled in: the
-  // map is showing its stand-in line, and a count under it would be counting
-  // nothing. A form that cannot be submitted as it stands says why under the
+  // No position, or no range to preview, is not a failed preview, it is a form
+  // not yet filled in: the map has no answer to draw, and a count under it
+  // would be counting nothing. A form that cannot be submitted as it stands says why under the
   // map instead of staying blank, because that is the readable half of the
   // disabled Query API button -- a title attribute is nothing on a phone.
   // Only when it cannot: a country-wide search is runnable and simply has no
   // position to preview, so it keeps the blank caption -- until it has to wait
   // for the bot check, which is said here for the same reason.
   function showUnplacedCaption(): void {
+    unplacedCaptionGeneration = previewGeneration;
     const blocked = submitBlockedReason.length > 0;
     positionField?.setMarkers([], blocked ? "needed" : "off", { reason: submitBlockedReason });
   }

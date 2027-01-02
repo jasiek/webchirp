@@ -28,6 +28,7 @@ from webchirp_bridge.channel_rows import (
     CSV_HEADERS,
     _coerce_csv_vals_for_chirp,
     _memory_from_row_values,
+    _memory_to_overwrite,
     _read_memory,
     _row_from_memory,
 )
@@ -37,8 +38,10 @@ from webchirp_bridge.radio_settings import _validate_and_apply_radio_settings
 from webchirp_bridge.row_validation import (
     _erased_copy,
     _immutable_policy_errors,
+    _memory_findings,
     _memory_slot_key,
     _prepare_row_change,
+    _row_extra_findings,
     _row_location,
 )
 from webchirp_bridge.runtime_errors import RuntimeUnsupportedError
@@ -197,7 +200,7 @@ def _read_radio_payload(
 
 def _apply_rows_to_radio_instance(
     radio: chirp_common.Radio, rows: Rows, session: Optional[RadioSession] = None
-) -> None:
+) -> set[int]:
     """Validate editable rows, then apply them to a radio instance.
 
     ``session`` is the one the radio was rebuilt from, when there is one: it
@@ -212,11 +215,17 @@ def _apply_rows_to_radio_instance(
     binary export reports these, and every value the driver refuses, as
     cells; this is the check that still holds for a caller that ran none, such
     as the agent CLI, or rows that changed after their preflight.
+
+    Returns the session's unreadable channels a row was written over. Those
+    decode now, but only in ``radio``: the caller drops them from the session
+    once ``radio`` is the session's image.
     """
     level_map = _level_map_for_radio(radio, session)
     valid_numbers = set(_iter_memory_numbers(radio))
+    unreadable = session.unreadable_channels if session else frozenset()
     seen_numbers = set()
     seen_slots: dict[int, int] = {}
+    replaced: set[int] = set()
     unreadable_erase_slots: dict[str, list[int]] = {}
     for row_index, row in enumerate(rows):
         number = _row_location(row)
@@ -245,7 +254,7 @@ def _apply_rows_to_radio_instance(
         # the flattened grid row, before deciding whether a write is allowed.
         # External properties participate in row equality and immutable-field
         # validation even though the driver memory itself does not contain them.
-        existing = _read_memory(radio, number)
+        existing = _memory_to_overwrite(radio, number, unreadable)
         vals = [str(row.get(h, "") or "") for h in CSV_HEADERS]
         vals = _coerce_csv_vals_for_chirp(vals)
         vals[0] = str(number)
@@ -261,10 +270,31 @@ def _apply_rows_to_radio_instance(
             # exactly like an untouched one here. Replay the sidecar against
             # the memory that was read a moment ago: it only writes when a
             # value actually differs, so an untouched row still costs nothing.
+            # The memory it would write is judged as the preflight judges an
+            # extras-only edit (_row_extra_findings), and refused or logged
+            # below as a changed channel is.
             extras_changed, _rejected = _apply_row_extras_to_memory(existing, row)
-            if extras_changed:
-                radio.set_memory(existing)
-            continue
+            if not extras_changed:
+                continue
+            validation_errors, warnings = _memory_findings(radio, existing)
+        elif action == "set":
+            # What the driver says of the channel with its extras attached,
+            # which the pass above, on the row-built memory alone, never
+            # sees: the preflight's own check (_row_extra_findings). A value
+            # the driver refuses is left to _apply_row_extras, which logs it
+            # and writes the rest of the channel.
+            _refused, extra_errors, extra_warnings = _row_extra_findings(
+                radio, row, existing, mem, action
+            )
+            known = {str(message) for message in (*validation_errors, *warnings)}
+            validation_errors = [
+                *validation_errors,
+                *(error for error in extra_errors if error not in known),
+            ]
+            warnings = [
+                *warnings,
+                *(warning for warning in extra_warnings if warning not in known),
+            ]
         if validation_errors:
             raise RuntimeUnsupportedError(
                 f"Channel {number}: {'; '.join(str(error) for error in validation_errors)}"
@@ -273,17 +303,21 @@ def _apply_rows_to_radio_instance(
             _log_debug(f"Channel {number} validation warning: {warning}")
         if action == "erase":
             _erase_memory(radio, number)
+        elif action == "skip":
+            radio.set_memory(existing)
         else:
             radio.set_memory(mem)
             _apply_row_extras(radio, number, row)
             if isinstance(radio, chirp_common.ExternalMemoryProperties):
                 radio.set_memory_extra(mem)
+            if number in unreadable:
+                replaced.add(number)
 
     # A slot that failed to decode on download was never offered to the user, so
     # its absence from the rows is not a deletion and must not be treated as one.
     # A row the user did supply for that number still writes normally: explicit
     # intent is in seen_numbers and never reaches this loop.
-    protected = (session.unreadable_channels if session else set()) - seen_numbers
+    protected = set(unreadable) - seen_numbers
     undeletable_slots: dict[str, list[int]] = {}
     for number in sorted(valid_numbers - seen_numbers - protected):
         # Omitted rows mean erase. Read first so immutable special channels are
@@ -312,6 +346,11 @@ def _apply_rows_to_radio_instance(
             continue
         _erase_memory(radio, number)
 
+    if replaced:
+        _log_debug(
+            f"Channels {_format_channel_numbers(sorted(replaced))} could not be "
+            f"decoded when this image was read and were written over by their rows"
+        )
     if protected:
         _log_debug(
             f"Channels {_format_channel_numbers(sorted(protected))} were left "
@@ -327,3 +366,4 @@ def _apply_rows_to_radio_instance(
         "are missing from the channel list but were kept, because the driver "
         "does not allow erasing them",
     )
+    return replaced

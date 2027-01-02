@@ -1053,10 +1053,14 @@ export function createChannelTable(ctx: UiContext) {
         cellNotes.delete(invalidCellKey(rowIdx, column));
       }
     }
-    for (const cell of result.cells) {
-      if (cell.note) {
-        cellNotes.set(invalidCellKey(rowIdx, cell.column), cell.note);
-        log.logDebug(`ROW CHECK channel=${channel} column=${cell.column}: ${cell.note}`);
+    // A column edited twice in one request -- a pending edit the bulk editor
+    // overwrites (editRequestFor) -- has two verdicts. As with its value, the
+    // last is the one on what the cell now holds.
+    const notes = new Map(result.cells.map((cell) => [cell.column, cell.note]));
+    for (const [column, note] of notes) {
+      if (note) {
+        cellNotes.set(invalidCellKey(rowIdx, column), note);
+        log.logDebug(`ROW CHECK channel=${channel} column=${column}: ${note}`);
       }
     }
     for (const warning of result.warnings) {
@@ -1557,9 +1561,29 @@ export function createChannelTable(ctx: UiContext) {
     return replaced;
   }
 
+  // How many channels the radio holds when there is no room for another, or
+  // null while there is. Each row needs one memory, including a row still
+  // waiting for its own, which reconcileLocations() serves before a new one;
+  // an untouched claim stands for an empty memory, so it takes none.
+  function fullCodeplugCapacity(): number | null {
+    const { lo, hi } = locationBounds();
+    const capacity = hi - lo + 1;
+    const rows = state.currentRows.filter((row) => !isUntouchedClaim(row)).length;
+    return rows >= capacity ? capacity : null;
+  }
+
   function insertNewChannelRow() {
     if (!state.currentHeaders.length) {
       log.setStatus("No channel schema loaded yet.");
+      return;
+    }
+    const capacity = fullCodeplugCapacity();
+    if (capacity !== null) {
+      // A notice, not a status line: the grid does not change, and the panel
+      // a status goes to is collapsed by default.
+      log.reportActionRejected("Insert channel", new Error(
+        `No free memory: this radio holds ${capacity} channel(s). Remove one before inserting another.`,
+      ));
       return;
     }
 
@@ -1581,7 +1605,7 @@ export function createChannelTable(ctx: UiContext) {
 
     selectRowsByIdentity([inserted]);
     render();
-    log.setStatus(`Inserted new channel at memory ${inserted.Location || "(none free)"}.`);
+    log.setStatus(`Inserted new channel at memory ${inserted.Location}.`);
   }
 
   function insertRowsAtSelectionOrEnd(rowsToInsert: ChannelRow[], label: string): boolean {
@@ -1670,9 +1694,11 @@ export function createChannelTable(ctx: UiContext) {
   // as a cut does there, and returns whether it did.
   function refuseUndeletableRemoval(rows: readonly ChannelRow[], verb: string): boolean {
     const undeletable = new Set(state.radioMetadata.columns.Location?.undeletable ?? []);
+    // parsedLocation, not Number(): a surplus row's blank Location is no
+    // memory at all, where Number("") would read it as memory 0.
     const locked = rows
-      .map((row) => Number(row.Location))
-      .filter((location) => undeletable.has(location));
+      .map(parsedLocation)
+      .filter((location): location is number => location !== null && undeletable.has(location));
     if (locked.length === 0) {
       return false;
     }
@@ -2598,8 +2624,9 @@ export function createChannelTable(ctx: UiContext) {
     notifySelectionChanged();
   }
 
-  // Record per-cell issues reported by the upload preflight. Returns how many
-  // cells were highlighted so the caller can decide whether to re-render.
+  // Record per-cell issues reported by the upload preflight, and return how
+  // many cells were highlighted. Like clearInvalidHighlights(), it changes
+  // only the record; the caller renders the grid to show it.
   function applyValidationIssues(issues: readonly RowIssue[] | null | undefined): number {
     let applied = 0;
     for (const issue of issues || []) {

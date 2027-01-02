@@ -4,8 +4,12 @@ import path from "node:path";
 import test from "node:test";
 import {
   SERIAL_GLOBAL_NAMES,
+  createSerialRpcHandler,
   installSerialBridgeGlobals,
 } from "../../web/js/serial-globals.ts";
+import { BrowserSerialBridge } from "../../web/js/serial.ts";
+import { makeEmitter, makeRecordingPort } from "../support/fake-serial.mjs";
+import { tick, withNavigator } from "../support/globals.mjs";
 import { repoRoot } from "../support/repo-paths.mjs";
 
 // The serial_* functions Python imports from js are defined once, by
@@ -66,4 +70,50 @@ test("each global sends one normalised message to the handler", async () => {
     { op: "reconfigure", payload: { options: { baudRate: 57600, stopBits: 2 } } },
     { op: "resetBuffers", payload: {} },
   ]);
+});
+
+// Only a missing value takes the default. A count of 0 is a read of nothing,
+// which pyserial answers with b"" at once; defaulted to 1, it waited for a
+// byte and took it off the line, stealing the next frame's first byte.
+test("a zero count or timeout is sent as zero, not as the default", async () => {
+  const sent = [];
+  const target = installSerialBridgeGlobals({}, async (msg) => {
+    sent.push(msg);
+    return { ok: true };
+  });
+
+  await target.serial_read_bytes(0, 500);
+  await target.serial_read_hex(0, 500);
+  await target.serial_read_bytes(4, 0);
+
+  assert.deepEqual(sent, [
+    { op: "readBytes", payload: { count: 0, timeoutMs: 500 } },
+    { op: "readHex", payload: { count: 0, timeoutMs: 500 } },
+    { op: "readBytes", payload: { count: 4, timeoutMs: 0 } },
+  ]);
+});
+
+test("serial_read_bytes(0) returns nothing at once and leaves the line alone", async (t) => {
+  const port = makeRecordingPort();
+  withNavigator(t, { serial: makeEmitter({ requestPort: async () => port }) });
+  const bridge = new BrowserSerialBridge();
+  await bridge.open(9600);
+  const target = installSerialBridgeGlobals({}, createSerialRpcHandler({
+    serialBridge: bridge,
+    logSerial() {},
+    onProgress() {},
+  }));
+  // On an idle line, a read of one byte would wait out the whole timeout.
+  const started = performance.now();
+  assert.deepEqual(await target.serial_read_bytes(0, 1000), []);
+  assert.ok(performance.now() - started < 500, "a read of nothing must not wait out its timeout");
+
+  // With a byte waiting, a read of one byte would take it off the line.
+  port.push([0x5a]);
+  await tick();
+  assert.deepEqual(await target.serial_read_bytes(0, 1000), []);
+  assert.deepEqual(await bridge.inWaiting(0), { available: 1 });
+  assert.deepEqual(await target.serial_read_bytes(1, 50), [0x5a]);
+
+  await bridge.close();
 });

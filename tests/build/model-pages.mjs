@@ -192,15 +192,16 @@ test("pages say what the driver says, not a shared default", async () => {
   await withGeneratedPages(({ pages }) => {
     const uv5r = pages.get("baofeng-uv-5r.html");
     const bf888 = pages.get("baofeng-bf-888.html");
+    const rt5r = pages.get("retevis-rt5r.html");
 
     assert.match(uv5r, /128 memory channels, numbered 0 to 127/);
     assert.match(uv5r, /Channel names up to 7 characters/);
     assert.match(bf888, /16 memory channels, numbered 1 to 16/);
     assert.match(bf888, /Channel names up to 6 characters/);
-    // The rebadge list is the main thing making one page's text unlike
-    // another's, so a change that drops it would leave the set much closer to
-    // a template than it looks.
-    assert.match(uv5r, /Retevis RT5R/);
+    // Former ALIASES models (e.g. Retevis RT5R) are now first-class registered
+    // classes with their own model pages.
+    assert.ok(rt5r, "Retevis RT5R has its own generated page");
+    assert.match(rt5r, /Retevis RT5R programming software/);
   });
 });
 

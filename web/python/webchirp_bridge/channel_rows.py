@@ -32,7 +32,7 @@ from webchirp_bridge.runtime_errors import RuntimeUnsupportedError
 from webchirp_bridge.session import resolve_optional_session
 
 if TYPE_CHECKING:
-    from typing import Any, Optional, Sequence
+    from typing import AbstractSet, Any, Optional, Sequence
     from webchirp_bridge.session import RadioSession
 
     # A channel as it crosses the JS/Python boundary: one JSON object per channel,
@@ -182,6 +182,27 @@ def _read_memory(radio: chirp_common.Radio, number: int) -> chirp_common.Memory:
     if isinstance(radio, chirp_common.ExternalMemoryProperties):
         mem = radio.get_memory_extra(mem)
     return mem
+
+
+def _memory_to_overwrite(
+    radio: chirp_common.Radio, number: int, unreadable: AbstractSet[int]
+) -> chirp_common.Memory:
+    """The memory a row for ``number`` is compared with and written over.
+
+    What ``_read_memory`` reads, except for a memory that would not decode
+    when the image was read (``unreadable``, the session's
+    ``unreadable_channels``) and still does not: there is nothing current to
+    compare with, so a row supplied for it stands in for the slot as for an
+    empty one. Desktop CHIRP keeps an empty Memory behind a row it could not
+    load (``_refresh_memory``, ``chirp/chirp/wxui/memedit.py:1534-1544``),
+    which is what an edit there starts from. Any other failure is raised.
+    """
+    try:
+        return _read_memory(radio, number)
+    except Exception:
+        if number not in unreadable:
+            raise
+        return chirp_common.Memory(number=number, empty=True)
 
 
 def parse_csv(csv_text: str, session_id: str = "") -> dict[str, Any]:
@@ -436,7 +457,8 @@ def _csv_text_for_memories(memories: Sequence[chirp_common.Memory], src_features
     not track separately — it copies rtone into ctone for radios with a single
     tone, and dtcs into rx_dtcs for radios without separate codes — so skipping
     it produces CSV that differs from CHIRP's in exactly those columns. A memory
-    the CSV driver rejects is logged and written unconverted, as CHIRP does.
+    the CSV driver rejects is logged and written unconverted, as CHIRP does,
+    except that a DVMemory still becomes a plain Memory.
 
     Two memories sharing a Location are both written, in the order given:
     CHIRP's export reads a radio, which has one memory per Location, but the
@@ -455,6 +477,11 @@ def _csv_text_for_memories(memories: Sequence[chirp_common.Memory], src_features
             )
         except import_logic.ImportError as exc:
             _log_debug(f"Channel {mem.number} exported unconverted: {exc}")
+            # Only import_mem()'s mem_cls turns a DVMemory into a plain Memory.
+            # CHIRP writes a refused one as it is, and DVMemory.to_csv() is the
+            # stale 18-field layout (see _row_values_for_csv): the line would
+            # not match the header, and no CSV import would take it back.
+            mem = _without_dv_routing(mem)
         radio.set_memory(mem)
     radio.memories = sorted(stores.stored, key=lambda mem: mem.number)
     return radio.as_string()

@@ -124,7 +124,7 @@ def export_image_base64(
     # With a backing image this is that image; without one, radio_instance()
     # is the zeroed map of the driver's declared size the export starts from.
     radio = session.radio_instance()
-    _apply_rows_to_radio_instance(radio, rows or [], session)
+    replaced = _apply_rows_to_radio_instance(radio, rows or [], session)
     # Settings are read from an image, and zeroes are none: an offline export
     # neither applies settings nor parses any to echo back, as
     # get_radio_settings refuses them for this session. Settings parsed from
@@ -140,6 +140,9 @@ def export_image_base64(
     if origin is ImageOrigin.SYNTHETIC and isinstance(radio, chirp_common.CloneModeRadio):
         radio.metadata = {SYNTHETIC_IMAGE_METADATA_KEY: ImageOrigin.SYNTHETIC.value}
     image_data = session.record_radio(radio, origin)
+    # A memory that would not decode and that a row was written over holds
+    # the row in this image, so it no longer needs protecting from erasure.
+    session.record_unreadable_channels(session.unreadable_channels - replaced)
     return {
         **_image_payload(image_data),
         "vendor": str(getattr(radio_cls, "VENDOR", "")),
@@ -159,13 +162,23 @@ def read_image_metadata_base64(image_b64: str) -> dict[str, Any]:
 
     vendor = str(metadata.get("vendor", "") or "")
     model = str(metadata.get("model", "") or "")
-    vendor, model = directory.MODEL_COMPAT.get((vendor, model), (vendor, model))
     variant = metadata.get("variant")
+    # Match directory.get_radio_by_image(): prefer a compat entry that names
+    # the variant, else fall back to vendor/model alone. MODEL_COMPAT is
+    # populated by @directory.model_compat as drivers import, so before any
+    # driver is loaded this is a no-op and the catalog's compat entries handle
+    # the fast-path lookup in web/js/image-metadata.ts.
+    compat = directory.MODEL_COMPAT.get(
+        (vendor, model, variant),
+        directory.MODEL_COMPAT.get((vendor, model)),
+    )
+    if compat:
+        vendor, model, variant = compat
     return {
         "hasMetadata": True,
         "rclass": str(metadata.get("rclass", "") or ""),
-        "vendor": vendor,
-        "model": model,
+        "vendor": str(vendor),
+        "model": str(model),
         # None (no variant recorded) and "" (an explicitly empty variant) are
         # different to CHIRP: get_radio_by_image skips the variant comparison
         # for the former and demands VARIANT == "" for the latter. Collapsing

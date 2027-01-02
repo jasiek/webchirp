@@ -144,6 +144,148 @@ test("a lost port is reported even when its close never settles", async (t) => {
   assert.equal(lost.length, 1, "a loss already reported is not reported again");
 });
 
+// prepareClone() awaits the re-rate, the buffer clear, the control lines and
+// the settle delay, and the adapter can go at any of them. Each await is a
+// window in which the loss tears the bridge down under the clone; the clone
+// has to stop there as not connected, not run on into a port it no longer
+// holds (a TypeError) or report a prepared port at 0 baud, and nothing it
+// does after the loss may be left on the torn-down bridge.
+const LOSS_DURING_PREPARE = [
+  {
+    name: "the buffer clear",
+    baudRate: 9600,
+    rig: (port) => {
+      port.discardInput = async () => {
+        port.unplug();
+      };
+    },
+  },
+  {
+    name: "an in-place re-rate",
+    baudRate: 57600,
+    capabilities: { framing: true, signals: true, reconfigure: "update" },
+    rig: (port) => {
+      port.reconfigure = async () => {
+        port.unplug();
+      };
+    },
+  },
+  {
+    name: "a reopening re-rate",
+    baudRate: 57600,
+    rig: (port) => {
+      const open = port.open;
+      port.open = async (options) => {
+        await open(options);
+        if (port.opens.length === 2) {
+          port.unplug();
+        }
+      };
+    },
+  },
+  {
+    // A reopen lets go of the streams before it closes the port, and the
+    // adapter can go while the reader is being cancelled. The teardown closes
+    // the vanished device, whose close never settles: a reopen that closed it
+    // again would wait on that for good, and must not open it either.
+    name: "the stream release of a reopening re-rate",
+    baudRate: 57600,
+    rig: (port) => {
+      const getReader = port.readable.getReader;
+      port.readable.getReader = () => {
+        const reader = getReader();
+        const cancel = reader.cancel;
+        reader.cancel = async () => {
+          port.unplug();
+          await cancel();
+        };
+        return reader;
+      };
+      const close = port.close;
+      port.close = async () => {
+        await close();
+        await new Promise(() => {});
+      };
+    },
+    check: (port) => {
+      assert.equal(port.closes, 1, "only the teardown closes the port");
+      assert.equal(port.opens.length, 1, "a port lost before its reopen is not reopened");
+    },
+  },
+  {
+    name: "the control lines",
+    baudRate: 9600,
+    rig: (port) => {
+      port.setSignals = async () => {
+        port.unplug();
+      };
+    },
+  },
+  {
+    // Unplugged by the clock once the control lines are set, so the loss
+    // lands while the bridge sleeps out the 10 ms settle delay.
+    name: "the settle delay",
+    baudRate: 9600,
+    rig: (port) => {
+      const setSignals = port.setSignals;
+      port.setSignals = async (signals) => {
+        await setSignals(signals);
+        setTimeout(() => port.unplug(), 0);
+      };
+    },
+  },
+];
+
+for (const { name, baudRate, capabilities, rig, check } of LOSS_DURING_PREPARE) {
+  // Bounded: a clone left waiting on a vanished port is the failure, not a
+  // test that never ends.
+  test(`a port lost during ${name} stops prepareClone() as not connected`, { timeout: 5000 }, async (t) => {
+    const port = makeRecordingPort(capabilities ? { capabilities } : {});
+    // Rigged before the open: an in-place transport has to bring its
+    // reconfigure() to the contract check.
+    rig(port);
+    const { bridge, lost } = await openContractBridge(t, port);
+
+    await assert.rejects(() => bridge.prepareClone(true, true, 10, baudRate), /Port is not connected/);
+    await tick();
+
+    assert.deepEqual(lost, [{ deviceName: "USB VID:PID 0x0403:0x6015" }]);
+    assert.equal(bridge.port, null);
+    assert.equal(bridge.writer, null, "no writer is left on a port the bridge let go of");
+    assert.equal(bridge.reader, null);
+    assert.equal(bridge.portOptions, null);
+    assert.equal(bridge.lastSignals, null);
+    assert.equal(port.closed, true);
+    check?.(port);
+  });
+}
+
+// The settle delay is for a radio on the other end of a port; once the
+// adapter has gone during the control lines there is none, and the clone
+// stops there rather than sleeping the delay out first.
+test("a port lost during the control lines does not wait out the settle delay", async (t) => {
+  const port = makeRecordingPort();
+  port.setSignals = async () => {
+    port.unplug();
+  };
+  const { bridge } = await openContractBridge(t, port);
+  // Frozen from here: a clone that sleeps out the delay never gets past it.
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+
+  let outcome = "still waiting out the settle delay";
+  bridge.prepareClone(true, true, 350, 9600).then(
+    () => {
+      outcome = "prepared";
+    },
+    (error) => {
+      outcome = error.message;
+    },
+  );
+  await tick();
+
+  assert.equal(outcome, "Port is not connected.");
+});
+
 // The backstop for a path nobody has found yet: a teardown that skipped the
 // report stands in for it. The call that finds the port gone reports it, so
 // the clone buttons go after one failed attempt instead of never.

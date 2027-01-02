@@ -227,14 +227,16 @@ const SERIAL_GLOBAL_OPS = Object.freeze({
   serial_open: (baudRate) => ["open", { baudRate: Number(baudRate) }],
   serial_close: () => ["close", {}],
   serial_write_hex: (hex) => ["writeHex", { hex: String(hex || "") }],
+  // Only a missing count or timeout is defaulted: a count of 0 is a read of
+  // nothing, which the bridge answers at once, as pyserial's read(0) does.
   serial_read_hex: (count, timeoutMs) => ["readHex", {
-    count: Number(count || 1),
-    timeoutMs: Number(timeoutMs || 1200),
+    count: Number(count ?? 1),
+    timeoutMs: Number(timeoutMs ?? 1200),
   }],
   serial_write_bytes: (bytes) => ["writeBytes", { bytes: Array.from(bytes || []) }],
   serial_read_bytes: (count, timeoutMs) => ["readBytes", {
-    count: Number(count || 1),
-    timeoutMs: Number(timeoutMs || 1200),
+    count: Number(count ?? 1),
+    timeoutMs: Number(timeoutMs ?? 1200),
   }],
   serial_in_waiting: (waitMs) => ["inWaiting", { waitMs: Number(waitMs || 0) }],
   serial_log: (message) => ["log", { message: String(message || "") }],

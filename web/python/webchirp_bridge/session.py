@@ -90,7 +90,9 @@ class RadioSession:
     the parent the user picked.
     ``unreadable_channels`` are the numbers ``get_memory`` raised on when the
     image was read; they were never in the grid, so their absence from the
-    rows is not a deletion and the upload path must not erase them.
+    rows is not a deletion and the upload path must not erase them. A row
+    the user supplies for one is written over it, and the upload or export
+    that writes it drops the number from here.
     ``undeletable_channels`` are the channels that image held which the
     driver will not erase (``empty`` in their ``Memory.immutable``); the grid
     refuses to delete them, as desktop CHIRP does.

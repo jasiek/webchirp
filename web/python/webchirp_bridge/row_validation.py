@@ -20,13 +20,14 @@ from webchirp_bridge.channel_extra import (
     ROW_EXTRA_KEY,
     _apply_row_extras_to_memory,
     _memory_once_written,
+    _row_extras_from_memory,
 )
 from webchirp_bridge.channel_rows import (
     CSV_HEADERS,
     DV_FIELD_HEADERS,
     _coerce_csv_vals_for_chirp,
     _memory_from_row_values,
-    _read_memory,
+    _memory_to_overwrite,
     _row_from_memory,
     _row_text_values,
 )
@@ -42,7 +43,7 @@ from webchirp_bridge.row_normalization import CellOutcome, _rejected, normalize_
 from webchirp_bridge.session import resolve_optional_session
 
 if TYPE_CHECKING:
-    from typing import Any, Literal, Optional, Sequence
+    from typing import AbstractSet, Any, Literal, Optional, Sequence
     from webchirp_bridge.channel_rows import Row, Rows
     from webchirp_bridge.session import RadioSession
 
@@ -322,21 +323,26 @@ def _extras_target(
 ) -> chirp_common.Memory:
     """The memory a row's extras will be replayed onto when it is written.
 
-    ``existing`` itself, except for a row written to a slot that is empty in
-    the image: most drivers build no extras for an empty slot, so the write
-    path replays the sidecar onto the memory read back after ``mem`` is
-    written (``_apply_row_extras``). The same write is made here, on a copy of
-    the radio, since ``radio`` may be the per-edit check's shared instance.
-    Only a row that carries a sidecar pays for the copy.
+    A "set" row's sidecar is replayed onto the memory read back after ``mem``
+    is written (``_apply_row_extras``), so an extra the sidecar does not name
+    is whatever that write left in the slot: the driver's default for the
+    many drivers that clear the record first, not the previous occupant's
+    value. The editor stores only the extras the user changed on a channel
+    created, pasted or imported over a slot (``channel-extra.ts``), and most
+    drivers build no extras at all for an empty slot, so the same write is
+    made here, on a copy of the radio, since ``radio`` may be the per-edit
+    check's shared instance.
+
+    ``existing`` stands in for it, without the copy, for any other row, and
+    for a sidecar that names every extra ``existing`` holds -- a row read
+    from the image carries them all -- since that sidecar sets each of them
+    whatever the write left.
     """
     stored = row.get(ROW_EXTRA_KEY)
-    if (
-        action != "set"
-        or not existing.empty
-        or getattr(existing, "extra", None)
-        or not isinstance(stored, dict)
-        or not stored
-    ):
+    if action != "set" or not isinstance(stored, dict) or not stored:
+        return existing
+    held = _row_extras_from_memory(existing)
+    if held and held.keys() <= stored.keys():
         return existing
     try:
         return _memory_once_written(_scratch_copy(radio), mem.dupe())
@@ -354,41 +360,71 @@ def _row_extra_findings(
     existing: chirp_common.Memory,
     mem: chirp_common.Memory,
     action: RowChangeAction,
-) -> tuple[list[str], list[str]]:
+) -> tuple[list[str], list[str], list[str]]:
     """What a row's driver extras would do to the memory they land on.
 
-    Two things nothing else in the preflight looks at. A stored value the
-    driver refuses -- an option this slot does not offer, a number outside its
-    range -- is a silent loss at write time: the rest of the channel is written
-    and that one setting keeps the destination's value. And a row whose grid
-    columns match the memory exactly is classified "skip", which returns before
-    ``validate_memory`` is ever called, so a driver with an extras-dependent
-    rule (``hf90`` on scan/selcall, ``ft450d`` on mode/filter, ``ar8200``) never
-    gets to see the combination an extras-only edit produces.
+    Returned as (refused, errors, warnings), two things nothing else looks
+    at. ``refused`` are the stored values the driver refuses -- an option
+    this slot does not offer, a number outside its range -- which are a
+    silent loss at write time: the rest of the channel is written and that
+    one setting keeps the destination's value. ``errors`` and ``warnings``
+    are the driver's ``validate_memory`` on the channel as it will be
+    written, extras included, for a driver with an extras-dependent rule
+    (``hf90`` on scan/selcall, ``ft450d`` on mode/filter, ``ar8200``).
+    Nothing else gives it that: a row whose grid columns match the memory
+    exactly is classified "skip", which returns before ``validate_memory`` is
+    ever called, and a changed row is validated in
+    ``_prepare_and_validate_memory`` as the row builds it, with no extras at
+    all (issue #356). So a changed row that carries a sidecar is validated
+    again with the extras the write will leave on it: the slot's once ``mem``
+    is written (``_extras_target``), with the sidecar applied. A row without
+    one is left to the driver's defaults (``_apply_row_extras_to_memory``),
+    so it has no extras to judge. The caller drops what the pass without
+    extras already reported.
 
-    Applying the sidecar to ``existing`` is safe here in a way it would not be
-    in the write path: the preflight builds a throwaway radio and re-reads each
-    memory, so the mutated setting objects are discarded with it.
-
-    A changed row re-validates in ``_prepare_and_validate_memory`` already, and
-    re-running it here with the extras attached would report every finding
-    twice; the value check still runs for those rows, which is the half that is
-    genuinely missing.
+    The upload preflight reports all three; the write path
+    (``_apply_rows_to_radio_instance``) refuses a "set" row on ``errors``,
+    as it does on the errors of the pass without extras, and a "skip" row
+    whose extras changed on what ``_memory_findings`` says of the memory it
+    is about to write, which is the one judged here. Applying the
+    sidecar to ``existing`` is safe in both: the preflight builds a throwaway
+    radio and re-reads each memory, so the mutated setting objects are
+    discarded with it, and the write path writes a "set" row's slot from
+    ``mem`` and re-reads it before replaying the sidecar
+    (``_apply_row_extras``), so ``existing`` is never written.
     """
     if action == "erase":
-        return [], []
+        return [], [], []
     target = _extras_target(radio, row, existing, mem, action)
     changed, rejected = _apply_row_extras_to_memory(target, row)
-    if not changed or action != "skip":
-        return list(rejected), []
+    stored = row.get(ROW_EXTRA_KEY)
+    if action == "set" and isinstance(stored, dict) and stored and target.extra:
+        judged = mem.dupe()
+        judged.extra = target.extra
+    elif action == "skip" and changed:
+        judged = existing
+    else:
+        return list(rejected), [], []
+    errors, warnings = _memory_findings(radio, judged)
+    return list(rejected), errors, warnings
+
+
+def _memory_findings(
+    radio: chirp_common.Radio, memory: chirp_common.Memory
+) -> tuple[list[str], list[str]]:
+    """The driver's ``validate_memory`` on one memory, as (errors, warnings).
+
+    The check a channel's extras are judged by, in the preflight
+    (``_row_extra_findings``) and in the write path's extras-only edit, which
+    writes the memory it judges. A driver that raises instead of answering
+    has refused the channel.
+    """
     try:
-        messages = radio.validate_memory(chirp_common.FrozenMemory(existing))
+        messages = radio.validate_memory(chirp_common.FrozenMemory(memory))
     except Exception as exc:
-        return [*rejected, str(exc)], []
+        return [str(exc)], []
     warnings, errors = chirp_common.split_validation_msgs(messages)
-    return [*rejected, *(str(error) for error in errors)], [
-        str(warning) for warning in warnings
-    ]
+    return [str(error) for error in errors], [str(warning) for warning in warnings]
 
 
 def _validation_column(message: ValidationMessage) -> str:
@@ -431,6 +467,7 @@ def _row_findings(
     level_map: dict[str, Any],
     bounds: Optional[tuple[int, int]],
     row: Row,
+    unreadable: AbstractSet[int] = frozenset(),
 ) -> tuple[list[CellFinding], list[CellFinding]]:
     """Everything one row's own values say about it, as (column, message) errors and warnings.
 
@@ -441,6 +478,8 @@ def _row_findings(
     and an in-bounds Location -- the change classification, the driver's
     ``validate_memory``, the immutable-field policy and the extras. What needs
     the whole grid (one Location used twice) stays with the upload.
+    ``unreadable`` are the memories that would not decode when the image was
+    read, which a row replaces (``_memory_to_overwrite``).
     """
     errors: list[CellFinding] = []
     warnings: list[CellFinding] = []
@@ -474,19 +513,28 @@ def _row_findings(
     if radio is None or location is None or not in_bounds:
         return errors, warnings
     try:
-        existing = _read_memory(radio, location)
+        existing = _memory_to_overwrite(radio, location, unreadable)
         action, mem, row_warnings, row_errors = _prepare_row_change(
             radio, row, existing, mem
         )
         # Extras ride on the row, not in a column, so they are checked against
         # the memory they will land on rather than through the column
         # machinery above -- including for a row the change classification
-        # skipped, which an extras-only edit always is.
-        extra_errors, extra_warnings = _row_extra_findings(
+        # skipped, which an extras-only edit always is. A changed row is
+        # validated twice, with and without its extras, so what the driver
+        # says either way is reported once, against its column.
+        refused, extra_errors, extra_warnings = _row_extra_findings(
             radio, row, existing, mem, action
         )
-        errors.extend((EXTRA_COLUMN, message) for message in extra_errors)
-        warnings.extend((EXTRA_COLUMN, message) for message in extra_warnings)
+        known = {str(message) for message in (*row_errors, *row_warnings)}
+        errors.extend(
+            (EXTRA_COLUMN, message)
+            for message in (*refused, *extra_errors)
+            if message not in known
+        )
+        warnings.extend(
+            (EXTRA_COLUMN, message) for message in extra_warnings if message not in known
+        )
         if action == "skip":
             return errors, warnings
     except Exception as exc:
@@ -580,6 +628,7 @@ def validate_rows_for_upload(rows: Rows, session_id: str = "") -> dict[str, Any]
     """
     session = resolve_optional_session(session_id)
     radio, level_map, bounds = _readable_radio_context(session)
+    unreadable = session.unreadable_channels if session else frozenset()
     seen_slots: dict[int, int] = {}
     issues: list[ValidationIssue] = []
     warnings: list[ValidationIssue] = []
@@ -598,7 +647,7 @@ def validate_rows_for_upload(rows: Rows, session_id: str = "") -> dict[str, Any]
                 )
             else:
                 seen_slots[slot] = row_index
-        row_errors, row_warnings = _row_findings(radio, level_map, bounds, row)
+        row_errors, row_warnings = _row_findings(radio, level_map, bounds, row, unreadable)
         issues.extend(_issue(row_index, column, message) for column, message in row_errors)
         warnings.extend(
             _issue(row_index, column, message) for column, message in row_warnings
@@ -677,6 +726,7 @@ def normalize_and_validate_rows(
     columns = _cached_column_metadata(session)["columns"]
     undeletable = frozenset((columns.get("Location") or {}).get("undeletable") or ())
     radio, level_map, bounds = _edit_check_context(session)
+    unreadable = session.unreadable_channels if session else frozenset()
     # Built on the first edit that asks for it: reading a driver's features
     # can build a radio instance, and almost no check needs them.
     power_levels: Optional[list[chirp_common.PowerLevel]] = None
@@ -701,7 +751,7 @@ def normalize_and_validate_rows(
             outcome = _refuse_undeletable_erase(outcome, column, row, undeletable)
             row[column] = outcome.value
             cells.append({"column": column, **outcome.as_json()})
-        errors, warnings = _row_findings(radio, level_map, bounds, row)
+        errors, warnings = _row_findings(radio, level_map, bounds, row, unreadable)
         results.append(
             {
                 "cells": cells,

@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING
 
 from chirp import chirp_common
 
+from webchirp_bridge.channel_rows import _memory_to_overwrite
 from webchirp_bridge.jsbridge import _log_debug
 from webchirp_bridge.radio_settings import _serialize_setting_value
 from webchirp_bridge.session import resolve_session
@@ -229,7 +230,9 @@ def get_channel_extra(session_id: str, location: Any) -> dict[str, Any]:
     values. The values reported here are the ones the backing image holds; the
     editor overlays whatever the row already carries on top, so a channel the
     user has moved or edited shows its own settings rather than the slot's.
-    An empty slot reports the defaults a channel written there would get.
+    An empty slot reports the defaults a channel written there would get, and
+    so does one that would not decode when the image was read: a row there
+    replaces it, starting from an empty memory (``_memory_to_overwrite``).
 
     Extras are per-memory in principle (a driver is free to expose different
     settings for different slots), so this resolves the memory the row names
@@ -244,12 +247,13 @@ def get_channel_extra(session_id: str, location: Any) -> dict[str, Any]:
     session = resolve_session(session_id)
     try:
         radio = session.radio_instance()
-        memory = radio.get_memory(number)
+        memory = _memory_to_overwrite(radio, number, session.unreadable_channels)
     except Exception as exc:
         _log_debug(f"Channel {number} extra settings unavailable: {exc}")
         # Two causes reach here and cannot be told apart from outside the
-        # driver: a slot it refuses to decode, and a driver with no backing
-        # state to decode from. The reason itself is in the debug panel.
+        # driver: a slot it refuses to decode that the image's read did not
+        # record, and a driver with no backing state to decode from. The
+        # reason itself is in the debug panel.
         return _channel_extra_payload(
             False,
             "This channel's extra settings could not be read. Download from the "
