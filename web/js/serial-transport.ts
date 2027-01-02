@@ -77,6 +77,11 @@ export interface SerialTransport {
   transport: string;
   capabilities: SerialTransportCapabilities;
   open: (options: SerialOpenOptions) => Promise<void>;
+  /**
+   * Ends a read pending on readable (done), or
+   * refuses with InvalidStateError while readable is locked, as Web Serial's
+   * does; never leaves the read pending.
+   */
   close: () => Promise<void>;
   /** Null while closed. */
   readable: ReadableStream<Uint8Array> | null;

@@ -9,6 +9,7 @@ import {
 import { makeFakeUsbDevice, okTransfer } from "../support/fake-usb.mjs";
 import { tick } from "../support/globals.mjs";
 import {
+  expectCloseEndsPendingRead,
   expectFullPipeline,
   expectOnePacketPerTransfer,
   expectStallRecovery,
@@ -280,6 +281,13 @@ test("FtdiSerialPort read path recovers when clearHalt cancels the queue", async
     sendPayload: fake.deliverPacket,
     sendEmpty: () => fake.deliverPacket(),
   });
+});
+
+test("FtdiSerialPort.close() ends a read still pending on its readable", async () => {
+  // Closing the device aborts the transfer the pull is awaiting, and a pull
+  // that returns without enqueuing, closing or erroring leaves the read
+  // pending for ever: close() closes the stream itself.
+  await expectCloseEndsPendingRead({ Port: FtdiSerialPort, fake: makeFakeDevice() });
 });
 
 test("FtdiSerialPort keeps a full pipeline of bulk IN transfers queued", async () => {

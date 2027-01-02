@@ -289,6 +289,33 @@ for (const { name, create } of TRANSPORTS) {
       await port.close();
     });
 
+    // A read pending when close() is called must not be left pending for
+    // ever: the close ends it ({done: true}), or refuses as Web Serial's does
+    // (InvalidStateError) while the readable is locked, leaving the read to
+    // the reader's own cancel.
+    test("close() ends a pending read, or refuses while the readable is locked", async () => {
+      const { port } = create();
+      await port.open(OPEN_OPTIONS);
+      const reader = port.readable.getReader();
+      const read = reader.read();
+      await tick();
+      const settled = (promise) => Promise.race([
+        promise,
+        new Promise((resolve) => setTimeout(() => resolve("still pending"), 500)),
+      ]);
+
+      const refusal = await port.close().then(() => null, (error) => error);
+      if (refusal) {
+        assert.equal(refusal.name, "InvalidStateError", refusal.message);
+        await reader.cancel();
+        assert.deepEqual(await settled(read), { value: undefined, done: true });
+        reader.releaseLock();
+        await port.close();
+        return;
+      }
+      assert.deepEqual(await settled(read), { value: undefined, done: true }, "close() left the read pending");
+    });
+
     test("a framing change succeeds or is refused exactly as capabilities.framing says", async () => {
       const { port } = create();
       const { bridge, applied } = await openThroughBridge(port);

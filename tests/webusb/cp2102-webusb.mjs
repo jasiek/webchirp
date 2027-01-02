@@ -16,6 +16,7 @@ import { createWebUsbSerial } from "../../web/js/webusb-serial.ts";
 import { bytesOf, makeFakeUsbDevice } from "../support/fake-usb.mjs";
 import { withNavigator } from "../support/globals.mjs";
 import {
+  expectCloseEndsPendingRead,
   expectFullPipeline,
   expectOnePacketPerTransfer,
   expectStallRecovery,
@@ -517,6 +518,13 @@ test("Cp2102SerialPort read path clears a stalled IN endpoint and passes raw byt
     endpointNumber: 1,
     payload: [0xec, 0x11, 0x13],
   });
+});
+
+test("Cp2102SerialPort.close() ends a read still pending on its readable", async () => {
+  // Closing the device aborts the transfer the pull is awaiting, and a pull
+  // that returns without enqueuing, closing or erroring leaves the read
+  // pending for ever: close() closes the stream itself.
+  await expectCloseEndsPendingRead({ Port: Cp2102SerialPort, fake: makeFakeDevice() });
 });
 
 test("Cp2102SerialPort keeps a full pipeline of bulk IN transfers queued", async () => {

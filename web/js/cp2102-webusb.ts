@@ -649,6 +649,9 @@ export class Cp2102SerialPort extends WebUsbTransport implements SerialTransport
       }
     };
     this.readable = new ReadableStream({
+      start: (controller) => {
+        this._readController = controller;
+      },
       // pull must not resolve until it has enqueued data (a pull that resolves
       // without enqueuing is never re-invoked — the deadlock hit in the FTDI
       // driver). With event mode off, CP210x bulk IN carries raw payload and
@@ -671,6 +674,11 @@ export class Cp2102SerialPort extends WebUsbTransport implements SerialTransport
               return;
             }
             const result = await transfer;
+            if (isClosed()) {
+              // close() has ended the stream; whatever this transfer brought,
+              // a stall included, must not reach the closing device.
+              return;
+            }
             if (result.status === "stall") {
               // Retire the pre-stall queue before clearing the halt.
               // clearHalt() cancels every transfer outstanding on the
@@ -722,6 +730,7 @@ export class Cp2102SerialPort extends WebUsbTransport implements SerialTransport
   async close() {
     this._unwatchDisconnect();
     this._closed = true;
+    this._endPendingRead();
     // Drive both control lines low first, unconditionally. Disabling the UART
     // does not reset these outputs (CP2102N A01 erratum E106 makes the host
     // responsible for deactivating them), so without this a disconnect can

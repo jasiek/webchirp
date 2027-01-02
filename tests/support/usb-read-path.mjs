@@ -101,3 +101,28 @@ export async function expectStallRecovery({
   assert.deepEqual(clearHaltCalls, [{ direction: "in", endpoint: endpointNumber }]);
   assert.deepEqual(Array.from(value), payload);
 }
+
+// close() with a read pending has to end that read ({done: true}), the way
+// a stream the caller cancels would: a pull still awaiting a transfer the
+// device never answers otherwise keeps the read pending for ever. And a
+// transfer that completes after the close -- a stall, here -- must not reach
+// the closing device: no clearHalt.
+export async function expectCloseEndsPendingRead({ Port, fake }) {
+  const { clearHaltCalls, deliver } = fake;
+  const port = new Port(fake.device);
+  await port.open({ baudRate: 9600 });
+  const reader = port.readable.getReader();
+  const read = reader.read();
+  await tick();
+
+  await port.close();
+  const outcome = await Promise.race([
+    read,
+    new Promise((resolve) => setTimeout(() => resolve("still pending"), 50)),
+  ]);
+  assert.deepEqual(outcome, { value: undefined, done: true }, "close() must end the pending read");
+
+  deliver({ status: "stall" });
+  await tick();
+  assert.deepEqual(clearHaltCalls, [], "a stall after close() must not reach the closing device");
+}
