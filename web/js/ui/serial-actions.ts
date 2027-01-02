@@ -531,7 +531,7 @@ export function createSerialActions(ctx: UiContext) {
     dom.webbluetoothConnectToggleEl.disabled = !togglesAllowed;
     dom.webbluetoothConnectToggleEl.title = blockedTitle
       || "Connect over WebBluetooth to a radio with built-in Bluetooth programming, "
-        + "or a BT-1AD programming dongle used with Ola Radio";
+        + "or a BT-1AD (Ola Radio) or TIDRADIO TD-BL-1 programming dongle";
 
     // Both clone operations talk to an open port, so neither is offered until
     // a port has been picked and opened through one of the connect buttons,

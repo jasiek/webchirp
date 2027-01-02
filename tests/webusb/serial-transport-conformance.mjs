@@ -12,7 +12,7 @@ import {
 import { assertSerialTransport } from "../../web/js/serial-transport.ts";
 import { WebBluetoothSerialPort } from "../../web/js/webbluetooth-serial.ts";
 import { CdcSerialPort } from "../../web/js/webusb-serial.ts";
-import { makeBluetoothDongle, makeBluetoothRadio } from "../support/fake-bluetooth.mjs";
+import { makeBluetoothDongle, makeBluetoothRadio, makeTidradioBl1Dongle } from "../support/fake-bluetooth.mjs";
 import { makeEmitter } from "../support/fake-serial.mjs";
 import { tick } from "../support/globals.mjs";
 import { CHIP_NAMES, createChipLoopbackPort, createEchoPort } from "../support/loopback-harness.mjs";
@@ -32,6 +32,9 @@ import { NodeSerialPort } from "../support/node-serial-port.mjs";
 //                                fake with TX jumpered to RX
 //   webbluetooth-ffe0            WebBluetoothSerialPort over a radio's own
 //                                FFE0/FFE1 GATT fake, echoing writes
+//   webbluetooth-tidradio-bl1    WebBluetoothSerialPort over the TIDRADIO
+//                                TD-BL-1 GATT fake, echoing writes and
+//                                rebooting on baud change
 //   node-serialport              NodeSerialPort over serialport's own
 //                                SerialPortMock (MockBinding, echo on), which
 //                                runs the real stream code without a device
@@ -125,6 +128,26 @@ function bluetoothRadioFixture() {
   };
 }
 
+// TIDRADIO TD-BL-1 over GATT: loss is the link dropping, no lines; baud
+// changes reboot via AT+RST and reconnect in place.
+function bluetoothTidradioBl1Fixture() {
+  const dongle = makeTidradioBl1Dongle({ baud: 57600, echo: true });
+  return {
+    port: new WebBluetoothSerialPort(dongle.device, {
+      baudWriteDelayMs: 0,
+      atTimeoutMs: 300,
+      disconnectTimeoutMs: 200,
+      reconnectDelayMs: 0,
+      reconnectIntervalMs: 1,
+      reconnectTimeoutMs: 500,
+    }),
+    usbDevice: null,
+    deviceLineWrites: NO_SIGNALS,
+    loseDevice: () => dongle.device.emit("gattserverdisconnected", { target: dongle.device }),
+    loseOtherDevice: () => makeTidradioBl1Dongle().device.emit("gattserverdisconnected", {}),
+  };
+}
+
 let mockPortCount = 0;
 
 // node-serialport over MockBinding. A line change is the binding's set(); loss
@@ -172,6 +195,7 @@ const TRANSPORTS = [
   { name: "webserial-native", create: nativeFixture },
   { name: "webbluetooth-bt1ad", create: bluetoothFixture },
   { name: "webbluetooth-ffe0", create: bluetoothRadioFixture },
+  { name: "webbluetooth-tidradio-bl1", create: bluetoothTidradioBl1Fixture },
   { name: "node-serialport", create: nodeFixture },
 ];
 
@@ -522,6 +546,7 @@ test("each transport declares the capabilities its adapter has", async () => {
     "webserial-native": { transport: "webserial", framing: true, signals: true, reconfigure: "reopen" },
     "webbluetooth-bt1ad": { transport: "webbluetooth", framing: false, signals: false, reconfigure: "update" },
     "webbluetooth-ffe0": { transport: "webbluetooth", framing: false, signals: false, reconfigure: "update" },
+    "webbluetooth-tidradio-bl1": { transport: "webbluetooth", framing: false, signals: false, reconfigure: "update" },
     "node-serialport": { transport: "node", framing: true, signals: true, reconfigure: "update" },
   });
 });
