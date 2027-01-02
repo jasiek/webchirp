@@ -165,7 +165,6 @@
     "web/js/analytics.ts#initAnalytics",
     "web/js/callsign-lookup.ts#createCallsignLookup",
     "web/js/cp2102-webusb.ts#cp2102QuantizeBaudRate",
-    "web/js/datasources.ts#resolveRepeaterApiBase",
     "web/js/datasources.ts#fetchCitySuggestions",
     "web/js/install-prompt.ts#isInstallAvailable",
     "web/js/install-prompt.ts#promptInstall",

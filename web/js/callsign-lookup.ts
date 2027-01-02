@@ -1,3 +1,4 @@
+import { apiRequest } from "./api-request.ts";
 import type { RepeaterRecord } from "./repeater-record.ts";
 import { parseRxfRecords } from "./rxf.ts";
 
@@ -119,19 +120,20 @@ export function createCallsignLookup(
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), LOOKUP_TIMEOUT_MS);
     try {
-      const response = await fetchImpl(`${lookupUrl}/${encodeURIComponent(callsign)}`, {
+      return await apiRequest(`${lookupUrl}/${encodeURIComponent(callsign)}`, {
         signal: controller.signal,
-      });
-      // 404 is the documented "not in any directory" answer and the reason the
-      // map simply does not appear; it is not an error and must not be logged
-      // or reported as one.
-      if (response.status === 404) {
-        return [];
-      }
-      if (!response.ok) {
-        throw new Error(`Callsign lookup failed with HTTP ${response.status}.`);
-      }
-      return parseLookupXml(await response.text());
+      }, async (response) => {
+        // 404 is the documented "not in any directory" answer and the reason the
+        // map simply does not appear; it is not an error and must not be logged
+        // or reported as one.
+        if (response.status === 404) {
+          return [];
+        }
+        if (!response.ok) {
+          throw new Error(`Callsign lookup failed with HTTP ${response.status}.`);
+        }
+        return parseLookupXml(await response.text());
+      }, fetchImpl);
     } finally {
       clearTimeout(timer);
     }

@@ -1,3 +1,4 @@
+import { apiRequest } from "../api-request.ts";
 import {
   parsePrzemiennikiMetaJson,
 } from "../datasources.ts";
@@ -664,13 +665,14 @@ export function createRepeaterAdapters(
 
     async function fetchPreviewBody(url: URL, values: QueryValues, rangeKm: number): Promise<RemotePreviewBody> {
       const headers = await requestHeaders(values);
-      const text = await withRequestTimeout(`${label} preview`, async (signal) => {
-        const response = await fetch(url.toString(), { headers, signal });
-        if (!response.ok) {
-          throw new Error(`${actionLabel} preview failed: HTTP ${response.status}`);
-        }
-        return response.text();
-      });
+      const text = await withRequestTimeout(`${label} preview`, (signal) => (
+        apiRequest(url.toString(), { headers, signal }, (response) => {
+          if (!response.ok) {
+            throw new Error(`${actionLabel} preview failed: HTTP ${response.status}`);
+          }
+          return response.text();
+        })
+      ));
       const parsed = parseRxfRecords(text, { source: adapterId });
       return { records: parsed.records, unusable: parsed.unusable, unusablePositions: parsed.unusablePositions, rangeKm };
     }
@@ -788,13 +790,14 @@ export function createRepeaterAdapters(
             // this fetch is what the modal blocks on while it opens, so a
             // stalled proxy would otherwise leave the toolbar click doing nothing
             // visible for minutes.
-            const text = await withRequestTimeout(`${label} dictionary request`, async (signal) => {
-              const response = await fetch(metaUrl, { signal });
-              if (!response.ok) {
-                throw new Error(`Dictionary request failed: HTTP ${response.status}`);
-              }
-              return response.text();
-            });
+            const text = await withRequestTimeout(`${label} dictionary request`, (signal) => (
+              apiRequest(metaUrl, { signal }, (response) => {
+                if (!response.ok) {
+                  throw new Error(`Dictionary request failed: HTTP ${response.status}`);
+                }
+                return response.text();
+              })
+            ));
             const parsed = parsePrzemiennikiMetaJson(text);
             log.logDebug(`Loaded ${label} filter options from /meta.`);
             return {
@@ -834,14 +837,15 @@ export function createRepeaterAdapters(
           // error-path read of a failed response can stall exactly as the success
           // path can, and either one strands the submit button on "Querying...".
           const headers = await requestHeaders(values);
-          const text = await withRequestTimeout(`${label} query`, async (requestSignal) => {
-            const response = await fetch(url.toString(), { headers, signal: requestSignal });
-            if (!response.ok) {
-              const body = await response.text();
-              throw new Error(`${actionLabel} query failed: HTTP ${response.status}\n${body.slice(0, 800)}`);
-            }
-            return response.text();
-          }, undefined, signal);
+          const text = await withRequestTimeout(`${label} query`, (requestSignal) => (
+            apiRequest(url.toString(), { headers, signal: requestSignal }, async (response) => {
+              if (!response.ok) {
+                const body = await response.text();
+                throw new Error(`${actionLabel} query failed: HTTP ${response.status}\n${body.slice(0, 800)}`);
+              }
+              return response.text();
+            })
+          ), undefined, signal);
           found = parseRxfRecords(text, { source: adapterId });
         }
         const fetched = found.records.length + found.unusable.length;

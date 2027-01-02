@@ -1,4 +1,4 @@
-// Sentry error reporting.
+// Sentry error reporting and sampled API tracing.
 //
 // Shaped deliberately like web/js/analytics.ts, and for the same reasons: the
 // production-host gate, the vendor loader and the redaction rules all live in
@@ -19,6 +19,7 @@
 
 import { SENTRY_SDK_URL, SENTRY_SDK_VERSION } from "./cdn-urls.ts";
 import { isServerOutage } from "./http-errors.ts";
+import { DEFAULT_REPEATER_API_BASE } from "./repeater-api.ts";
 import { isPythonError, isRuntimeCallError } from "./runtime-errors.ts";
 import {
   isSerialPortOpenFailed,
@@ -38,6 +39,7 @@ export type SentrySdk = typeof import("@sentry/browser");
 // CDN build is the same version of (type-only: nothing is imported at runtime).
 type SentryEvent = Parameters<NonNullable<BrowserOptions["beforeSend"]>>[0];
 type SentryBreadcrumb = Parameters<NonNullable<BrowserOptions["beforeBreadcrumb"]>>[0];
+type SentryTransaction = Parameters<NonNullable<BrowserOptions["beforeSendTransaction"]>>[0];
 type SentryMetrics = NonNullable<SentrySdk["metrics"]>;
 type MetricOptions = Parameters<SentryMetrics["count"]>[2];
 export type CaptureContext = {action?: string, tags?: Record<string, unknown>};
@@ -73,6 +75,48 @@ export const SENTRY_HOSTS = Object.freeze([
   "codeplug.org",
   "webchirp.org",
 ]);
+
+// Deployment overrides do not automatically become trusted tracing targets.
+// Share the production base with endpoint configuration without importing UI.
+function isTracedApiRequest(url: string): boolean {
+  try {
+    return new URL(url).origin === new URL(DEFAULT_REPEATER_API_BASE).origin;
+  } catch {
+    return false;
+  }
+}
+
+// Page-load and navigation tracing are disabled: each explicit API exchange
+// needs its own root unless a caller already supplied an active parent.
+// Keep all SDK calls outside the operation, so telemetry cannot retry a fetch,
+// replace its error, or end the trace before its body consumer has settled.
+export async function traceApiRequest<T>(
+  url: string,
+  run: (traceHeaders: Record<string, string>) => Promise<T>,
+): Promise<T> {
+  let span: ReturnType<SentrySdk["startInactiveSpan"]> | undefined;
+  let headers: Record<string, string> = {};
+  try {
+    const client = sdk;
+    if (client && isTracedApiRequest(url)) {
+      const create = () => client.startInactiveSpan({ name: "API request", op: "http.client" });
+      span = client.getActiveSpan() ? create() : client.startNewTrace(create);
+      headers = { ...client.getTraceData({ span }) };
+    }
+  } catch {
+    // A broken SDK costs telemetry, never the API exchange.
+  }
+  try {
+    const result = await run(headers);
+    try { span?.setStatus({ code: 1 }); } catch { /* Telemetry only. */ }
+    return result;
+  } catch (error) {
+    try { span?.setStatus({ code: 2, message: "internal_error" }); } catch { /* Telemetry only. */ }
+    throw error;
+  } finally {
+    try { span?.end(); } catch { /* Telemetry only. */ }
+  }
+}
 
 // Browser noise that is never actionable: a benign layout notification, a
 // browser extension's messaging call failing inside the page (Safari and
@@ -328,6 +372,9 @@ const SCRUB_RULES: ReadonlyArray<[RegExp, string | ((match: string, ...groups: s
   // Query strings first. A repeater query puts the user's coordinates in the
   // URL, so the URL of a failed fetch is a location fix.
   [/(https?:\/\/[^\s"'<>]*?)\?[^\s"'<>]*/gi, "$1?[query]"],
+  [/(https?:\/\/[^\s"'<>]*?)#[^\s"'<>]*/gi, "$1#[fragment]"],
+  // Lookup paths carry a callsign even when the request has no query string.
+  [/\/lookup\/[^/?#\s"'<>]+/g, "/lookup/:callsign"],
   // Codeplug file names, which are named after their owner as often as not.
   // This is defence in depth: nothing in this app throws with a file name in
   // the message, and CHIRP is handed bytes rather than a name. It matches a
@@ -508,9 +555,7 @@ export function scrubEvent(event: SentryEvent): SentryEvent {
       value.value = scrubText(value.value);
     }
   }
-  for (const crumb of event.breadcrumbs || []) {
-    scrubBreadcrumb(crumb);
-  }
+  scrubSharedFields(event);
   const python = event.contexts?.python;
   if (python && typeof python === "object") {
     for (const key of ["message", "traceback", "js_cause"]) {
@@ -519,8 +564,52 @@ export function scrubEvent(event: SentryEvent): SentryEvent {
       }
     }
   }
+  return event;
+}
+
+// Sanitize the SDK's URL attributes without touching trace/span identifiers.
+function scrubTraceSpan(span: { description?: string; data?: Record<string, unknown> } | undefined): void {
+  if (!span || typeof span !== "object") {
+    return;
+  }
+  if (typeof span.description === "string") {
+    span.description = scrubText(span.description);
+  }
+  const data = span.data || {};
+  for (const [key, value] of Object.entries(data)) {
+    if (/^(?:http|url)\.(?:.*\.)?(?:query|fragment|body|cookies?|headers?)(?:[._]|$)/.test(key)) {
+      delete data[key];
+    } else if (typeof value === "string"
+      && !/(?:^|[._])(?:trace|span|parent_span|segment)[._]id$/.test(key)) {
+      // SDK attributes can gain URL-bearing keys; redact values rather than
+      // maintaining a list of URL keys. Identifiers still join trace segments.
+      data[key] = scrubText(value);
+    }
+  }
+}
+
+// What an error event and a transaction have in common, redacted in place.
+function scrubSharedFields(event: SentryEvent | SentryTransaction): void {
+  for (const crumb of event.breadcrumbs || []) {
+    scrubBreadcrumb(crumb);
+  }
   if (typeof event.request?.url === "string") {
     event.request.url = scrubText(event.request.url);
+  }
+}
+
+// Transactions bypass beforeSend, so redact their root and child spans here.
+export function scrubTransaction(event: SentryTransaction): SentryTransaction {
+  scrubSharedFields(event);
+  if (typeof event.transaction === "string") {
+    event.transaction = scrubText(event.transaction);
+  }
+  if (event.request) {
+    event.request = { url: event.request.url };
+  }
+  scrubTraceSpan(event.contexts?.trace);
+  for (const span of event.spans || []) {
+    scrubTraceSpan(span);
   }
   return event;
 }
@@ -831,9 +920,19 @@ export function initOptions(release: string | undefined, sdk?: TransportFactorie
     // No IP addresses, no cookies, no request headers. The default, set here
     // because it is the kind of default that must not change silently.
     sendDefaultPii: false,
-    // Errors only. Performance tracing would multiply the event volume for a
-    // browser app whose slow part is a CDN download nobody can act on.
-    tracesSampleRate: 0,
+    // Sample roots once; the API continues the browser's sampling decision.
+    tracesSampleRate: 0.01,
+    // Headers are attached only by web/js/api-request.ts to an explicit span.
+    // A future plain fetch must not inherit a page-lifetime propagation context.
+    tracePropagationTargets: [],
+    dataCollection: {
+      userInfo: false,
+      cookies: false,
+      httpHeaders: { request: false, response: false },
+      httpBodies: [],
+      urlQueryParams: false,
+    },
+    beforeSendTransaction: scrubTransaction,
     maxBreadcrumbs: 30,
     // Metrics default to on in the SDK; set explicitly for the same reason
     // sendDefaultPii is, because it is a decision rather than an inherited

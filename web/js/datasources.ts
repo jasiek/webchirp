@@ -1,9 +1,13 @@
+import { apiRequest } from "./api-request.ts";
+import { DEFAULT_REPEATER_API_BASE } from "./repeater-api.ts";
 import { withRequestTimeout } from "./request-timeout.ts";
 import { highestPowerOption, powerAtMost } from "./row-power.ts";
 import type { RowBuilderHooks } from "./row-power.ts";
 import type { ChannelRow } from "./ui/channel-values.ts";
 import type { City } from "./ui/query-fields.ts";
 import { errorFields } from "./error-details.ts";
+
+export { resolveRepeaterApiBase } from "./repeater-api.ts";
 
 const PMR446_FREQUENCIES_MHZ = Array.from(
   { length: 16 },
@@ -76,18 +80,6 @@ const MURS_CHANNELS = [
   { name: "MURS 5", frequency: "154.60000", bandwidthKhz: 20 },
 ];
 
-// Base URL of the API that fronts przemienniki.net, repeaterbook.com and IRTS.
-// The first two upstreams don't send browser CORS headers, so their query
-// features depend on a proxy that adds them. api.webchirp.org restricts its
-// CORS allowlist to this app's own origins -- https://codeplug.org,
-// https://webchirp.org, and localhost or 127.0.0.1 on any port for npm run
-// dev -- so forks hosted elsewhere can point
-// this at their own proxy or leave it blank to disable those two sources. IRTS
-// remains available through the default API when the override is blank.
-// Overridable per-deployment via a <meta name="webchirp-repeater-api-base">
-// tag (see index.html and buildRepeaterEndpoints).
-const DEFAULT_REPEATER_API_BASE = "https://api.webchirp.org";
-
 // Derive the remote-directory endpoint URLs from an API base. A blank base
 // disables the two proxy-dependent directories, but IRTS remains on the
 // default API: that first-party route is part of the hosted app's contract and
@@ -142,22 +134,6 @@ function buildRepeaterEndpoints(apiBase: string = DEFAULT_REPEATER_API_BASE): Re
   };
 }
 
-const REPEATER_API_BASE_META = "webchirp-repeater-api-base";
-
-// Resolve the repeater API base for this deployment. A
-// <meta name="webchirp-repeater-api-base"> tag overrides the built-in default:
-// its content (a proxy base URL, or blank to disable the online-query
-// features) wins when the tag is present; without the tag the default applies.
-// Shared rather than owned by the query modal, because the hover map reads the
-// same deployment setting and the two must not disagree about it.
-export function resolveRepeaterApiBase() {
-  const meta = document.querySelector(`meta[name="${REPEATER_API_BASE_META}"]`);
-  if (meta) {
-    return String(meta.getAttribute("content") || "").trim();
-  }
-  return DEFAULT_REPEATER_API_BASE;
-}
-
 // Shorter than REPEATER_REQUEST_TIMEOUT_MS because this fires on a keystroke: a
 // suggestion list that arrives after the user has finished typing is worth
 // nothing, and a stalled connection would only block tile requests.
@@ -207,13 +183,14 @@ export async function fetchCitySuggestions(
   }
   // The body is read inside the deadline for the same reason every other
   // directory request reads it there: fetch() resolves on headers alone.
-  const body = await withRequestTimeout("City lookup", async (signal) => {
-    const response = await fetch(url.toString(), { signal });
-    if (!response.ok) {
-      throw new Error(`City lookup failed: HTTP ${response.status}`);
-    }
-    return response.text();
-  }, CITY_SUGGEST_TIMEOUT_MS);
+  const body = await withRequestTimeout("City lookup", (signal) => (
+    apiRequest(url.toString(), { signal }, (response) => {
+      if (!response.ok) {
+        throw new Error(`City lookup failed: HTTP ${response.status}`);
+      }
+      return response.text();
+    })
+  ), CITY_SUGGEST_TIMEOUT_MS);
   return parseCitySuggestions(body);
 }
 
