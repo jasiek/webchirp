@@ -175,7 +175,11 @@ export type QueryPurpose = "preview" | "import";
 export interface DirectoryAnswer {
   /** Every repeater the query found, in the order the map and grid get them. */
   records: RepeaterRecord[];
-  /** Entries the directory sent that are not repeaters the grid could hold. */
+  /**
+   * Entries the directory sent that are not repeaters the grid could hold.
+   * The preview caption counts every one as in range, so a preview that
+   * fetched more ground than the radius cuts these to it.
+   */
   unusable: SkippedRepeater[];
   /** The query's mode selection, for a repeater that offers several. */
   preferredModes?: RepeaterMode[];
@@ -327,7 +331,8 @@ export function createRepeaterSources(
   // without coordinates (inserted, not plottable) and one the selected radio
   // cannot express (plottable, not inserted). Both are counted. Only in-range
   // repeaters go through the row builder, which allocates rows but inserts
-  // nothing; an entry that is no repeater at all counts as unsupported.
+  // nothing; an entry that is no repeater at all counts as unsupported, and
+  // the adapter has already cut those to the radius (DirectoryAnswer.unusable).
   async function summarizePreview(
     answer: DirectoryAnswer,
     position: QueryPosition,
@@ -629,6 +634,15 @@ export function createRepeaterAdapters(
     async function previewRemote(values: QueryValues): Promise<DirectoryAnswer> {
       const radiusKm = Number(values.radius);
       const url = buildQueryUrl(values, radiusKm * PREVIEW_RANGE_FACTOR);
+      const preferredModes = rxfPreferredModes(queriedModes(values));
+      // Every record goes to the map, which dims those beyond the ring; the
+      // unusable entries are only counted, all of them as in range, so they
+      // are cut to the radius here as the import cuts them (withinRadius).
+      const answerFrom = (body: RemotePreviewBody): DirectoryAnswer => ({
+        records: body.records,
+        unusable: values.position ? unusableWithin(body, values.position, radiusKm) : body.unusable,
+        preferredModes,
+      });
       // Keyed without the range, since nudging the range is the commonest edit:
       // a cached body serves any search whose widened area it covers, and only
       // the in-range flags are recomputed. The test is against the widened
@@ -636,9 +650,8 @@ export function createRepeaterAdapters(
       // for a 30 km search it would have nothing beyond the ring to dim.
       const key = keyWithoutRange(url);
       const cached = previewCache.get(key);
-      const preferredModes = rxfPreferredModes(queriedModes(values));
       if (cached && cached.rangeKm >= radiusKm * PREVIEW_RANGE_FACTOR) {
-        return { records: cached.records, unusable: cached.unusable, preferredModes };
+        return answerFrom(cached);
       }
       // Registered before the first await, so the moment the shell has asked
       // for this preview an import of the same search knows it is coming.
@@ -654,7 +667,7 @@ export function createRepeaterAdapters(
         // Cached before the flight is forgotten, so the search is never
         // covered by neither.
         rememberBounded(previewCache, key, body, PREVIEW_CACHE_LIMIT);
-        return { records: body.records, unusable: body.unusable, preferredModes };
+        return answerFrom(body);
       } finally {
         if (previewFlights.get(key) === flight) {
           previewFlights.delete(key);
@@ -718,18 +731,28 @@ export function createRepeaterAdapters(
     // and this one's 6371.0088 km differ by centimetres at these ranges), so a
     // narrower search is a subset of a wider one. One with no position is
     // kept, as the preview caption counts it among what Query API inserts.
-    function withinRadius(body: RemotePreviewBody, position: QueryPosition, radiusKm: number):
-      { records: RepeaterRecord[]; unusable: SkippedRepeater[] } {
-      const kept = (latitude: number | null, longitude: number | null) => latitude === null
+    function keptWithin(position: QueryPosition, radiusKm: number) {
+      return (latitude: number | null, longitude: number | null) => latitude === null
         || longitude === null
         || haversineKm(position.latitude, position.longitude, latitude, longitude) <= radiusKm;
+    }
+
+    function withinRadius(body: RemotePreviewBody, position: QueryPosition, radiusKm: number):
+      { records: RepeaterRecord[]; unusable: SkippedRepeater[] } {
+      const kept = keptWithin(position, radiusKm);
       return {
         records: body.records.filter((record) => kept(record.latitude, record.longitude)),
-        unusable: body.unusable.filter((entry) => {
-          const at = body.unusablePositions.get(entry) || null;
-          return kept(at?.latitude ?? null, at?.longitude ?? null);
-        }),
+        unusable: unusableWithin(body, position, radiusKm),
       };
+    }
+
+    // The body's unusable entries within `radiusKm`, by the same rule.
+    function unusableWithin(body: RemotePreviewBody, position: QueryPosition, radiusKm: number): SkippedRepeater[] {
+      const kept = keptWithin(position, radiusKm);
+      return body.unusable.filter((entry) => {
+        const at = body.unusablePositions.get(entry) || null;
+        return kept(at?.latitude ?? null, at?.longitude ?? null);
+      });
     }
 
     // The covering preview's body, waiting for it if it is still on its way.
@@ -963,16 +986,18 @@ export function createRepeaterAdapters(
     }
 
     // Filtered entries as records, with the query's mode selection. An entry
-    // filterRsgbRecords() let through always has a usable frequency; one that
-    // somehow did not would be reported, not dropped.
-    function answerFrom(entries: readonly RsgbEntry[], modes: readonly string[]): DirectoryAnswer {
+    // filterRsgbRecords() let through has a frequency, but not necessarily
+    // one in whole hertz; one without is reported, not dropped, when it is
+    // within `radiusKm` (DirectoryAnswer.unusable), as the preview's entries
+    // reach past it.
+    function answerFrom(entries: readonly RsgbEntry[], modes: readonly string[], radiusKm: number): DirectoryAnswer {
       const records: RepeaterRecord[] = [];
       const unusable: SkippedRepeater[] = [];
       for (const entry of entries) {
         const record = rsgbToRepeaterRecord(entry);
         if (record) {
           records.push(record);
-        } else {
+        } else if (entry.distanceKm <= radiusKm) {
           unusable.push({ repeater: String(entry.record?.repeater || "").trim(), reason: "frequency" });
         }
       }
@@ -1003,7 +1028,7 @@ export function createRepeaterAdapters(
         modes,
         onlyOperational: values.only,
       });
-      return { ...answerFrom(entries, modes), truncated: plan.truncated };
+      return { ...answerFrom(entries, modes, radiusKm), truncated: plan.truncated };
     }
 
     // The query the Query API button runs.
@@ -1058,7 +1083,7 @@ export function createRepeaterAdapters(
       log.logDebug(`RSGB RESULTS ${records.length} fetched, ${deduped.length} unique, ${entries.length} matched`);
 
       return {
-        ...answerFrom(entries, modes),
+        ...answerFrom(entries, modes, radiusKm),
         onImported: (inserted) => {
           // result_count is the point of this event: a query that returns
           // nothing means the filters, the radius or the API are wrong, and
