@@ -319,9 +319,10 @@ test("removing a channel frees its memory and moves no other channel", async () 
 
 test("a full codeplug's surplus row is not mistaken for an undeletable memory 0", async () => {
   // Issue #365: on a 0-indexed radio whose memory 0 cannot be deleted, the
-  // blank Location of a row inserted into a full codeplug read as memory 0,
-  // so neither Remove nor Cut could get rid of it.
-  const { document } = await bootWithRows(
+  // blank Location of a row added to a full codeplug read as memory 0, so
+  // neither Remove nor Cut could get rid of it. Insert refuses to add one
+  // (issue #433); a paste keeps what does not fit rather than lose it.
+  const { document, navigator } = await bootWithRows(
     [
       { Location: "0", Name: "Fixed", Frequency: "462.562500" },
       { Location: "1", Name: "Alpha", Frequency: "146.520000" },
@@ -329,19 +330,25 @@ test("a full codeplug's surplus row is not mistaken for an undeletable memory 0"
     ],
     { min: 0, max: 2, undeletable: [0] },
   );
-  click(document, "#channel-insert");
+  navigator.clipboard = {
+    readText: async () => "Location\tName\tFrequency\n7\tExtra\t145.000000\n",
+  };
+  click(document, "#channel-paste");
   await flushMicrotasks();
   assert.deepEqual(tableLocations(document), ["0", "1", "2", ""], "the surplus row has no memory");
-  assert.deepEqual(selectedNames(document), [""], "the surplus row is the selection");
+  assert.deepEqual(selectedNames(document), ["Extra"], "the surplus row is the selection");
 
   click(document, "#channel-remove");
   await flushMicrotasks();
   assert.deepEqual(tableNames(document), ["Fixed", "Alpha", "Bravo"]);
 
-  click(document, "#channel-insert");
+  // Remove selected the channel before it, which a paste would overwrite.
+  assert.deepEqual(selectedNames(document), ["Bravo"]);
+  clickLocationButton(document, 2);
+  click(document, "#channel-paste");
   await flushMicrotasks();
   assert.deepEqual(tableLocations(document), ["0", "1", "2", ""]);
-  assert.deepEqual(selectedNames(document), [""]);
+  assert.deepEqual(selectedNames(document), ["Extra"]);
   const clipboard = new Map();
   await dispatch(document.body, "cut", { clipboardData: { setData: (type, text) => clipboard.set(type, text) } });
   assert.equal(clipboard.size, 1, "the surplus row reached the clipboard");
