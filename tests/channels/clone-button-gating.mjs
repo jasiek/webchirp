@@ -9,6 +9,7 @@ import {
   flushMicrotasks,
   selectRadioBySearch,
 } from "../support/ui-interactions.mjs";
+import { fakeSentryTracing } from "../support/fake-sentry-tracing.mjs";
 import { makeWindow } from "../support/fake-window.mjs";
 import { withRadioSessions } from "../support/fake-runtime-api.mjs";
 import { initSentry, resetSentryForTests } from "../../web/js/sentry.ts";
@@ -123,6 +124,7 @@ test("unsupported transports never count as failed connects while adapter failur
   t.after(resetSentryForTests);
   const metrics = [];
   await initSentry(makeWindow(), { loadSdk: async () => ({
+    ...fakeSentryTracing,
     init() {},
     metrics: { count: (name, value, options) => metrics.push({ name, value, ...options }) },
   }) });
@@ -157,6 +159,7 @@ test("a connect's metric names the cable the chooser picked, whichever way it en
   t.after(resetSentryForTests);
   const metrics = [];
   await initSentry(makeWindow(), { loadSdk: async () => ({
+    ...fakeSentryTracing,
     init() {},
     withScope() {},
     captureException() {},
@@ -217,6 +220,7 @@ test("a connect whose chooser was dismissed names no cable", async (t) => {
   t.after(resetSentryForTests);
   const metrics = [];
   await initSentry(makeWindow(), { loadSdk: async () => ({
+    ...fakeSentryTracing,
     init() {},
     withScope() {},
     captureException() {},
@@ -843,6 +847,7 @@ test("repeated Upload presses start and report one write, and its failure frees 
   t.after(resetSentryForTests);
   const metrics = [];
   await initSentry(makeWindow(), { loadSdk: async () => ({
+    ...fakeSentryTracing,
     init() {},
     withScope() {},
     captureException() {},
@@ -932,6 +937,7 @@ test("every clone outcome carries the transport the clone started over", async (
   t.after(resetSentryForTests);
   const metrics = [];
   await initSentry(makeWindow(), { loadSdk: async () => ({
+    ...fakeSentryTracing,
     init() {},
     withScope() {},
     captureException() {},

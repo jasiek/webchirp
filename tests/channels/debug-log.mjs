@@ -5,6 +5,7 @@ import "../support/register-cdn-imports.mjs";
 import { createDebugLog } from "../../web/js/ui/debug-log.ts";
 import { initOptions, initSentry, resetSentryForTests } from "../../web/js/sentry.ts";
 import { markBootstrapFailure } from "../../web/js/runtime-bootstrap.ts";
+import { fakeSentryTracing } from "../support/fake-sentry-tracing.mjs";
 import { debugPanelElements } from "../support/ui-interactions.mjs";
 
 test("debug output is folded initially and toggles both hidden regions together", () => {
@@ -78,6 +79,7 @@ test("a delayed clipboard failure reopens a panel collapsed while copying", asyn
 function makeSentrySdk() {
   const captured = [];
   return {
+    ...fakeSentryTracing,
     captured,
     init() {},
     withScope(fn) {

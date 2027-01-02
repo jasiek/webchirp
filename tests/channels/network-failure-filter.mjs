@@ -20,6 +20,7 @@ import "../support/register-cdn-imports.mjs";
 import { initOptions, initSentry, isNetworkFailure, resetSentryForTests } from "../../web/js/sentry.ts";
 import { createBootstrapCrashReporter, markBootstrapFailure } from "../../web/js/runtime-bootstrap.ts";
 import { createHttpStatusError, isServerOutage, SERVER_OUTAGE } from "../../web/js/http-errors.ts";
+import { fakeSentryTracing } from "../support/fake-sentry-tracing.mjs";
 import { installIndexPage } from "../support/index-page.mjs";
 
 // Whether beforeSend drops the event Sentry would build for this failure.
@@ -32,6 +33,7 @@ function isDropped(error) {
 function makeSentrySdk() {
   const captured = [];
   return {
+    ...fakeSentryTracing,
     captured,
     init() {},
     withScope(fn) {

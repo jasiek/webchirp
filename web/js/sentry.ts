@@ -20,6 +20,8 @@
 import { SENTRY_SDK_URL, SENTRY_SDK_VERSION } from "./cdn-urls.ts";
 import { isServerOutage } from "./http-errors.ts";
 import { isPythonError, isRuntimeCallError } from "./runtime-errors.ts";
+import { resolveRepeaterApiBase } from "./datasources.ts";
+import { createTracingOptions } from "./sentry-tracing.ts";
 import {
   isSerialPortOpenFailed,
   isSerialUnsupported,
@@ -831,9 +833,9 @@ export function initOptions(release: string | undefined, sdk?: TransportFactorie
     // No IP addresses, no cookies, no request headers. The default, set here
     // because it is the kind of default that must not change silently.
     sendDefaultPii: false,
-    // Errors only. Performance tracing would multiply the event volume for a
-    // browser app whose slow part is a CDN download nobody can act on.
+    // Baseline reporting remains usable if optional tracing cannot initialize.
     tracesSampleRate: 0,
+    tracePropagationTargets: [],
     maxBreadcrumbs: 30,
     // Metrics default to on in the SDK; set explicitly for the same reason
     // sendDefaultPii is, because it is a decision rather than an inherited
@@ -897,7 +899,15 @@ export async function initSentry(
     // Both are network round trips and neither needs the other, so they overlap
     // rather than adding up.
     const [module, release] = await Promise.all([loadSdk(), resolveRelease(win)]);
-    module.init(initOptions(release, module));
+    let tracingOptions: BrowserOptions = {};
+    try {
+      tracingOptions = createTracingOptions(module, resolveRepeaterApiBase(win.document));
+    } catch (error) {
+      // Retain queued crashes and report the tracing failure after the baseline
+      // SDK starts, rather than losing all diagnostics to an optional feature.
+      captureError(error, { action: "Tracing initialization" });
+    }
+    module.init({ ...initOptions(release, module), ...tracingOptions });
     loaded = module;
     sdk = module;
   } catch {

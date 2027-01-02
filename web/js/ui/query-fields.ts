@@ -505,7 +505,7 @@ export function createPositionField(
     updateCount(drawn);
   }
 
-  let previewTimer = 0;
+  let previewTimer: ReturnType<typeof setTimeout> | undefined;
   // Width of the last render, so a resize can tell a card that actually
   // changed shape from one that merely reflowed.
   let lastPreviewWidth = 0;
@@ -613,7 +613,7 @@ export function createPositionField(
       clearTimeout(previewTimer);
     }
     previewTimer = setTimeout(() => {
-      previewTimer = 0;
+      previewTimer = undefined;
       renderPreview();
     }, PREVIEW_DEBOUNCE_MS);
   }
@@ -621,7 +621,7 @@ export function createPositionField(
   function cancelScheduledPreview() {
     if (previewTimer) {
       clearTimeout(previewTimer);
-      previewTimer = 0;
+      previewTimer = undefined;
     }
   }
 
