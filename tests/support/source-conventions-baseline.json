@@ -135,7 +135,6 @@
     "scripts/coverage.ts#readFloors",
     "scripts/coverage.ts#checkFloors",
     "scripts/coverage.ts#main",
-    "scripts/dev-server.ts#resolveRequestPath",
     "scripts/dev-server.ts#applyIsolationHeaders",
     "scripts/ga-dimensions.ts#validateDeclarations",
     "scripts/ga-dimensions.ts#parseArgs",
