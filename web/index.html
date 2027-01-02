@@ -11,7 +11,7 @@
       out in prose here -- build-dist rewrites every occurrence of one, comments
       included.
     -->
-    <script type="module" src="./js/sentry.js"></script>
+    <script type="module" src="./js/sentry.ts"></script>
     <!--
       Analytics. Everything with logic in it lives in the module below, shared
       with about.html: the production-host gate, the vendor loader it injects,
@@ -22,7 +22,7 @@
       the vendor at all. Do not spell asset paths out in prose here — build-dist
       rewrites every occurrence of one, comments included.
     -->
-    <script type="module" src="./js/analytics.js"></script>
+    <script type="module" src="./js/analytics.ts"></script>
     <!--
       Home-screen install. Cancels the browser's own install prompt and parks
       it for the toolbar button, which is the only way most Android users ever
@@ -32,7 +32,7 @@
       paths out in prose here -- build-dist rewrites every occurrence of one,
       comments included.
     -->
-    <script type="module" src="./js/install-prompt.js"></script>
+    <script type="module" src="./js/install-prompt.ts"></script>
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <!--
       Base URL of the API that fronts przemienniki.net, repeaterbook.com and
@@ -42,7 +42,20 @@
       proxy-dependent query sources; IRTS remains on the built-in default.
       Removing this tag falls back to that default for every source.
     -->
-    <meta name="webchirp-repeater-api-base" content="https://api.codeplug.org" />
+    <meta name="webchirp-repeater-api-base" content="https://api.webchirp.org" />
+    <!--
+      Cloudflare Turnstile site key for the RepeaterBook query, which the API
+      refuses without a token when it holds the matching secret. Left blank
+      here: scripts/build-dist.ts fills it in from TURNSTILE_SITE_KEY. Blank
+      renders no check and sends no token.
+    -->
+    <meta name="webchirp-turnstile-site-key" content="" />
+    <!--
+      The API's TURNSTILE_BYPASS_TOKEN, sent as a Bearer token in place of a
+      Turnstile token. Always blank here and in dist/: only npm run dev fills
+      it, from the same environment variable (scripts/dev-turnstile-bypass.ts).
+    -->
+    <meta name="webchirp-turnstile-bypass-token" content="" />
     <title>WebCHIRP | Browser-based CHIRP radio programming</title>
     <meta
       name="description"
@@ -116,10 +129,6 @@
           </p>
         </div>
         <div class="toolbar-actions">
-          <button id="install-app" class="toolbar-install" title="Install WebCHIRP as an app on this device" hidden>
-            Install app
-          </button>
-          <a class="toolbar-link" href="./about.html">About</a>
           <button id="load-codeplug" type="button" title="Load a CHIRP CSV (.csv) or binary codeplug (.img) file">
             Load
           </button>
@@ -133,60 +142,85 @@
             </div>
           </div>
           <!--
-            The only in-app link to the generated per-model pages
-            (web/radios/, built by scripts/build-model-pages.mjs). They exist to
-            be found from search, but a set of pages nothing links to is one a
-            crawler has to be told about twice; this is the path it follows
-            from the page it already knows.
+            On a phone only Load and Export share the row with the title;
+            everything below folds behind this toggle (web/js/ui/toolbar-menu.ts).
+            Wider than that the toggle is hidden and the group's box dissolves
+            (display: contents), so its members line up with Load and Export.
           -->
-          <a class="toolbar-link" href="./radios/index.html">Supported Radios</a>
-          <a class="toolbar-link" href="./licensing/index.html">Get a radio license!</a>
-          <!--
-            The two off-site community links are marks, not buttons: they are
-            not part of the codeplug workflow the rest of the toolbar drives,
-            so they sit last and drop the button chrome to stay out of the way.
-          -->
-          <a
-            class="toolbar-icon-link"
-            href="https://github.com/jasiek/webchirp"
-            target="_blank"
-            rel="noreferrer"
-            title="View on GitHub"
-            aria-label="View on GitHub"
+          <button
+            id="toolbar-more-toggle"
+            class="toolbar-more-toggle"
+            type="button"
+            title="More"
+            aria-label="More"
+            aria-expanded="false"
+            aria-controls="toolbar-more"
           >
-            <svg
-              class="toolbar-logo"
-              viewBox="0 0 16 16"
-              aria-hidden="true"
-              focusable="false"
-            >
-              <path
-                fill="currentColor"
-                d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"
-              />
+            <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+              <path d="M4 7h16M4 12h16M4 17h16" />
             </svg>
-          </a>
-          <a
-            class="toolbar-icon-link"
-            href="https://www.facebook.com/groups/1373495940888652"
-            target="_blank"
-            rel="noreferrer"
-            title="Facebook Group"
-            aria-label="Facebook Group"
-          >
-            <svg
-              class="toolbar-logo"
-              viewBox="0 0 24 24"
-              aria-hidden="true"
-              focusable="false"
+          </button>
+          <div id="toolbar-more" class="toolbar-more">
+            <button id="install-app" class="toolbar-install" title="Install WebCHIRP as an app on this device" hidden>
+              Install app
+            </button>
+            <!--
+              The only in-app link to the generated per-model pages
+              (web/radios/, built by scripts/build-model-pages.ts). They exist to
+              be found from search, but a set of pages nothing links to is one a
+              crawler has to be told about twice; this is the path it follows
+              from the page it already knows.
+            -->
+            <a class="toolbar-link" href="./radios/index.html">Supported Radios</a>
+            <a class="toolbar-link" href="./licensing/index.html">Get a radio license!</a>
+            <a class="toolbar-link" href="./about.html">About</a>
+            <!--
+              The two off-site community links are marks, not buttons: they are
+              not part of the codeplug workflow the rest of the toolbar drives,
+              so they sit last and drop the button chrome to stay out of the way.
+            -->
+            <a
+              class="toolbar-icon-link"
+              href="https://github.com/jasiek/webchirp"
+              target="_blank"
+              rel="noreferrer"
+              title="View on GitHub"
+              aria-label="View on GitHub"
             >
-              <circle cx="12" cy="12" r="12" fill="#1877f2" />
-              <path
-                fill="#fff"
-                d="M13.7 23v-9h3l.5-3.5h-3.5V8.3c0-1 .3-1.7 1.8-1.7h1.9V3.5c-.3 0-1.5-.1-2.8-.1-2.8 0-4.7 1.7-4.7 4.8v2.3H6.8V14h3.1v9h3.8z"
-              />
-            </svg>
-          </a>
+              <svg
+                class="toolbar-logo"
+                viewBox="0 0 16 16"
+                aria-hidden="true"
+                focusable="false"
+              >
+                <path
+                  fill="currentColor"
+                  d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"
+                />
+              </svg>
+            </a>
+            <a
+              class="toolbar-icon-link"
+              href="https://www.facebook.com/groups/1373495940888652"
+              target="_blank"
+              rel="noreferrer"
+              title="Facebook Group"
+              aria-label="Facebook Group"
+            >
+              <svg
+                class="toolbar-logo"
+                viewBox="0 0 24 24"
+                aria-hidden="true"
+                focusable="false"
+              >
+                <circle cx="12" cy="12" r="12" fill="#1877f2" />
+                <path
+                  fill="#fff"
+                  d="M13.7 23v-9h3l.5-3.5h-3.5V8.3c0-1 .3-1.7 1.8-1.7h1.9V3.5c-.3 0-1.5-.1-2.8-.1-2.8 0-4.7 1.7-4.7 4.8v2.3H6.8V14h3.1v9h3.8z"
+                />
+              </svg>
+            </a>
+          </div>
         </div>
       </header>
 
@@ -235,23 +269,23 @@
               </div>
               <progress id="clone-progress-bar" max="100"></progress>
             </div>
-          </details>
 
-          <section id="sidebar-warning" class="sidebar-warning-panel" aria-label="Experimental software warning">
-            <strong>Warning</strong>
-            <p id="standard-driver-warning">
-              This software is experimental and there are no guarantees that it will work -
-              you are using it at your own risk.
-            </p>
-            <p id="unofficial-driver-warning" hidden>
-              In addition to using this experimental software, you have chosen to use drivers which are experimental and only meant for experienced tinkerers, unafraid of hardware failures. You need to be aware that you radio may stop working, and may become bricked.
-            </p>
-            <p>
-              73 de <a href="https://www.qrz.com/db/HF2J">HF2J</a>
-            </p>
-          </section>
-          <a id="use-quansheng-drivers" href="?drivers=quansheng-unofficial" hidden>Use unofficial Quansheng drivers</a>
-          <a id="use-chirp-drivers" href="/" hidden>Use CHIRP drivers only</a>
+            <section id="sidebar-warning" class="sidebar-warning-panel" aria-label="Experimental software warning">
+              <strong>Warning</strong>
+              <p id="standard-driver-warning">
+                This software is experimental and there are no guarantees that it will work -
+                you are using it at your own risk.
+              </p>
+              <p id="unofficial-driver-warning" hidden>
+                In addition to using this experimental software, you have chosen to use drivers which are experimental and only meant for experienced tinkerers, unafraid of hardware failures. You need to be aware that you radio may stop working, and may become bricked.
+              </p>
+              <p>
+                73 de <a href="https://www.qrz.com/db/HF2J">HF2J</a>
+              </p>
+            </section>
+            <a id="use-quansheng-drivers" href="?drivers=quansheng-unofficial" hidden>Use unofficial Quansheng drivers</a>
+            <a id="use-chirp-drivers" href="/" hidden>Use CHIRP drivers only</a>
+          </details>
         </aside>
 
         <section class="editor-panel">
@@ -290,7 +324,7 @@
               </button>
               <!--
                 Bulk edit ships disabled and follows the grid selection
-                (web/js/ui/channel-bulk-edit.js). Labelled rather than
+                (web/js/ui/channel-bulk-edit.ts). Labelled rather than
                 icon-only: nothing about a pencil says it edits every selected
                 channel at once, and this is the toolbar's only action whose
                 scope is not obvious from the row it lands on.
@@ -308,6 +342,23 @@
                   <path d="M18.6 11.4 20.6 13.4 15 19h-2v-2z" />
                 </svg>
                 Edit in bulk
+              </button>
+              <!--
+                The toolbar's one toggle (web/js/ui/channel-table.ts keeps
+                aria-pressed, the title and the disabled state): numbered rows,
+                the middle one with a number and nothing else. Starts disabled
+                and off; the grid enables it once a radio is selected.
+              -->
+              <button
+                id="channel-show-empty"
+                type="button"
+                class="channel-toolbar-icon"
+                title="Select a radio to show its empty memories"
+                aria-label="Show empty memories"
+                aria-pressed="false"
+                disabled
+              >
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h2M9.5 6H20M4 12h2M4 18h2M9.5 18H20" /></svg>
               </button>
               <span class="channel-toolbar-divider" role="separator" aria-orientation="vertical"></span>
               <button id="channel-cut" type="button" class="channel-toolbar-icon" title="Cut the selected channels to the clipboard" aria-label="Cut selected channels">
@@ -350,6 +401,13 @@
                 <span aria-hidden="true">🇺🇸</span> FRS
               </button>
               <button
+                id="channel-add-murs"
+                type="button"
+                title="United States: add the 5 licence-free MURS simplex channels, 151/154 MHz"
+              >
+                <span aria-hidden="true">🇺🇸</span> MURS
+              </button>
+              <button
                 id="channel-add-pmr446"
                 type="button"
                 title="Europe: add the 16 licence-free PMR446 simplex channels, 446 MHz"
@@ -365,14 +423,19 @@
                 description.
               -->
               <div class="channel-toolbar-group" role="group" aria-labelledby="channel-repeater-label">
-                <span class="channel-toolbar-label" id="channel-repeater-label">Repeaters</span>
-                <button
-                  id="channel-import-przemienniki"
-                  type="button"
-                  title="Poland and neighbouring Europe: query the przemienniki.net repeater directory"
-                >
-                  <span aria-hidden="true">🇪🇺</span> przemienniki.net
-                </button>
+                <!-- Keeps the label on the same line as the first directory:
+                     the group's buttons wrap among the rest of the toolbar's,
+                     and on its own the label could end a line. -->
+                <span class="channel-toolbar-lead">
+                  <span class="channel-toolbar-label" id="channel-repeater-label">Repeaters</span>
+                  <button
+                    id="channel-import-przemienniki"
+                    type="button"
+                    title="Poland and neighbouring Europe: query the przemienniki.net repeater directory"
+                  >
+                    <span aria-hidden="true">🇪🇺</span> przemienniki.net
+                  </button>
+                </span>
                 <button
                   id="channel-import-repeaterbook"
                   type="button"
@@ -413,18 +476,20 @@
                 <div class="channel-empty-card">
                   <span class="channel-empty-icon" aria-hidden="true">📻</span>
                   <h2>No channels loaded, what now?</h2>
-                  <li>
-                    Most users would usually select their radio model, connect it and clone it
-                    to read the channel list.
-                  </li>
-                  <li>
-                    You can also add nearby repeater channels by picking a data source
-                    from the toolbar above the grid.
-                  </li>
-                  <li>
-                    If you already have a codeplug either as CSV or in binary format,
-                    you can open and edit it.
-                  </li>
+                  <ul class="channel-empty-steps">
+                    <li>
+                      Most users would usually select their radio model, connect it and clone it
+                      to read the channel list.
+                    </li>
+                    <li>
+                      You can also add nearby repeater channels by picking a data source
+                      from the toolbar above the grid.
+                    </li>
+                    <li>
+                      If you already have a codeplug either as CSV or in binary format,
+                      you can open and edit it.
+                    </li>
+                  </ul>
                   <p class="channel-empty-hint">
                     Dragging a .csv or .img file onto the page works too.
                   </p>
@@ -489,7 +554,24 @@
             disclosure. Copy and Clear only mean anything with the log on
             screen, so they stay inside the collapsible group.
           -->
+          <!--
+            The privacy policy link sits in this bar because it is the app's
+            footer: always on screen on a desktop, and the end of the page on a
+            phone. Google Play requires a link inside the app visible during
+            normal use, and the Android app has no other way to reach the page.
+            It opens a new tab so following it cannot unload unsaved channels.
+          -->
           <div class="debug-header-actions">
+            <a class="footer-link" href="./privacy.html" target="_blank" rel="noopener">Privacy Policy</a>
+            <!--
+              Reopens the analytics consent banner. This panel is the page's
+              bottom bar, so this is its footer link. Shipped hidden: the
+              analytics module reveals it on the production host, the only
+              place there is a choice to change.
+            -->
+            <button type="button" class="footer-link-button" data-analytics-consent-settings hidden>
+              Cookie settings
+            </button>
             <button id="report-issue" type="button">Report Bug</button>
             <div id="debug-actions" class="debug-actions" hidden>
               <button id="debug-copy" type="button">Copy</button>
@@ -511,7 +593,7 @@
     <!--
       Per-channel driver settings (CHIRP's Memory.extra): the editor behind the
       grid's Extra column. The grid is empty on purpose -- the fields depend on
-      the driver and on the channel, so web/js/ui/channel-extra.js builds them
+      the driver and on the channel, so web/js/ui/channel-extra.ts builds them
       from what the runtime reports when the modal opens.
     -->
     <div
@@ -540,7 +622,7 @@
       Bulk channel editor (issue #146): the modal behind the toolbar's "Edit in
       bulk" button. Both grids are empty on purpose -- the column list depends
       on the loaded schema and the extras on the driver, so
-      web/js/ui/channel-bulk-edit.js builds them when the modal opens.
+      web/js/ui/channel-bulk-edit.ts builds them when the modal opens.
     -->
     <div
       id="channel-bulk-edit-modal"
@@ -555,8 +637,8 @@
         unticked field would make the form invalid and suppress the submit
         event, so applying some other field would do nothing at all. Bounds are
         checked on the ticked fields only, in readSettingControl
-        (web/js/ui/setting-fields.js) and normalizeCellValue
-        (web/js/ui/channel-values.js), and reported on the field itself.
+        (web/js/ui/setting-fields.ts) and by the runtime (previewRowEdits in
+        web/js/ui/channel-table.ts), and reported on the field itself.
       -->
       <form id="channel-bulk-edit-form" class="modal-card" novalidate>
         <h2 id="channel-bulk-edit-title">Edit selected channels</h2>
@@ -585,7 +667,7 @@
     <!--
       Single query modal shared by every repeater directory (przemienniki.net,
       RepeaterBook, IRTS, RSGB ETCC). The grid is empty on purpose: each field is
-      built per source by web/js/ui/query-fields.js when the modal opens.
+      built per source by web/js/ui/query-fields.ts when the modal opens.
     -->
     <div
       id="repeater-query-modal"
@@ -598,6 +680,14 @@
         <h2 id="repeater-query-title">Query repeater source</h2>
         <div id="repeater-query-grid" class="modal-grid"></div>
         <div class="modal-actions">
+          <!-- The open source's credit, set from its attribution (repeater-sources.ts). -->
+          <a
+            id="repeater-query-attribution"
+            class="modal-attribution"
+            target="_blank"
+            rel="noopener"
+            hidden
+          ></a>
           <button id="repeater-query-cancel" type="button">Cancel</button>
           <button id="repeater-query-submit" type="submit">Query API</button>
         </div>
@@ -607,7 +697,7 @@
     <!--
       Static OSM context map for repeater channels that carry coordinates
       (issue #57). The tooltip is the desktop hover surface; the modal is the
-      touch-device tap surface. Both are populated by web/js/ui/repeater-map.js.
+      touch-device tap surface. Both are populated by web/js/ui/repeater-map.ts.
     -->
     <div id="repeater-map-tooltip" class="repeater-map-tooltip hidden" aria-hidden="true">
       <div id="repeater-map-tooltip-coords" class="repeater-map-coords"></div>
@@ -664,7 +754,7 @@
       web/python/webchirp_bridge/runtime_errors.py). Those messages are
       instructions, and Debug Output is the wrong surface for an instruction --
       it is folded away by default, and what it shows when it opens is a Python
-      traceback. Title and message are filled in by web/js/ui/notice-modal.js;
+      traceback. Title and message are filled in by web/js/ui/notice-modal.ts;
       the markup carries neither, because nothing here is specific to uploads.
     -->
     <div
@@ -764,7 +854,7 @@
     </div>
 
     <input id="codeplug-file" type="file" accept=".csv,.img" hidden />
-    <script type="module" src="./js/version-info.js"></script>
-    <script type="module" src="./app.js"></script>
+    <script type="module" src="./js/version-info.ts"></script>
+    <script type="module" src="./app.ts"></script>
   </body>
 </html>

@@ -4,7 +4,7 @@
     <meta charset="UTF-8" />
     <!-- Same analytics wiring as index.html; the module below owns the logic,
          including the production-host gate and the vendor loader it injects. -->
-    <script type="module" src="./js/analytics.js"></script>
+    <script type="module" src="./js/analytics.ts"></script>
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>About WebCHIRP</title>
     <!--
@@ -59,11 +59,25 @@
           This project is still evolving, so expect rough edges and verify writes carefully,
           especially on first use with a particular model.
         </p>
+	<p>
+	  Blog post: <a href="https://jasiek.me/2026/02/13/webchirp-running-chirp-in-the-browser">WebCHIRP - running CHIRP in the browser</a>
+	</p>
         <p>
           Source code: <a href="https://github.com/jasiek/webchirp" target="_blank" rel="noreferrer">github.com/jasiek/webchirp</a>
         </p>
         <p class="about-signoff">73 de HF2J / M0NIT</p>
       </section>
+      <!--
+        The privacy policy link, and the control that reopens the analytics
+        consent banner. The button ships hidden: the analytics module reveals
+        it on the production host, the only place there is a choice to change.
+      -->
+      <footer class="about-footer">
+        <a class="footer-link" href="./privacy.html">Privacy Policy</a>
+        <button type="button" class="footer-link-button" data-analytics-consent-settings hidden>
+          Cookie settings
+        </button>
+      </footer>
     </main>
   </body>
 </html>

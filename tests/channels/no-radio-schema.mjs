@@ -2,7 +2,7 @@
 //
 // CHIRP has no "no radio" state: an editor with nothing loaded is
 // generic_csv.CSVRadio, a real driver whose RadioFeatures are deliberately
-// permissive. This app follows it — loadEmptySchema (web/js/ui/codeplug-io.js)
+// permissive. This app follows it — loadEmptySchema (web/js/ui/codeplug-io.ts)
 // installs get_default_schema() (web/python/webchirp_bridge/column_metadata.py)
 // as state.radioMetadata — so the startup grid offers the same pickers,
 // validates through the same code path and imports through the same row
@@ -18,41 +18,62 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { CSV_FORMAT_HEADERS } from "../../web/js/clipboard.js";
-import { buildPmr446Rows, buildPrzemiennikiRows } from "../../web/js/datasources.js";
-import { buildRsgbRows } from "../../web/js/rsgb.js";
+import { CSV_FORMAT_HEADERS } from "../../web/js/clipboard.ts";
+import { buildPmr446Rows } from "../../web/js/datasources.ts";
+import { rsgbRows, rxfRows } from "../support/repeater-rows.mjs";
 import { ensureModule, sharedHarness } from "../support/chirp.mjs";
+import { installIndexPage, pageElement } from "../support/index-page.mjs";
 import {
-  FakeElement,
   channelRows,
+  domEvent,
   flushMicrotasks,
-  installFakeDom,
   selectRadioBySearch,
-} from "../support/fake-dom.mjs";
-import { withRadioSessions } from "../support/fake-runtime-api.mjs";
+} from "../support/ui-interactions.mjs";
+import { fakeRowCheck, withRadioSessions } from "../support/fake-runtime-api.mjs";
+
+// The runtime the grid checks its writes with: the real one, through the
+// harness, with no radio selected -- so the default schema's rules apply, as
+// they do in the app before a radio is picked.
+async function harnessRuntimeApi() {
+  const harness = await sharedHarness();
+  return {
+    normalizeAndValidateRows: ({ sessionId, rows }) =>
+      harness.rpc("normalize_and_validate_rows", { session_id: sessionId, rows }),
+  };
+}
 
 // The grid with the driver metadata a caller passes in. `columns` undefined is
-// the state before the startup schema has been fetched.
-async function tableWithMetadata(columns, rows = []) {
-  installFakeDom();
-  const { createChannelTable } = await import("../../web/js/ui/channel-table.js");
+// the state before the startup schema has been fetched. Its row builders ask
+// runtimeApi for every verdict (buildRows in web/js/ui/channel-table.ts).
+// sessionId names the radio the runtime is asked about, as the selected
+// radio's session does; empty is no radio. debug collects the lines the grid
+// writes to Debug Output.
+async function tableWithMetadata(columns, rows = [], runtimeApi = null, { sessionId = "", debug = [] } = {}) {
+  installIndexPage();
+  const { createChannelTable } = await import("../../web/js/ui/channel-table.ts");
   const dom = {
-    tableHead: new FakeElement("thead"),
-    tableBody: new FakeElement("tbody"),
-    tableScrollEl: new FakeElement("div"),
-    channelEmptyStateEl: new FakeElement("div"),
+    tableHead: pageElement("tableHead"),
+    tableBody: pageElement("tableBody"),
+    tableScrollEl: pageElement("tableScrollEl"),
+    channelEmptyStateEl: pageElement("channelEmptyStateEl"),
+    channelShowEmptyEl: pageElement("channelShowEmptyEl"),
   };
   const state = {
     currentHeaders: CSV_FORMAT_HEADERS.slice(),
     currentRows: rows,
     radioMetadata: columns ? { headers: CSV_FORMAT_HEADERS.slice(), columns } : {},
+    radioSession: sessionId ? { id: sessionId } : null,
+    runtimeApi: runtimeApi ?? await harnessRuntimeApi(),
   };
   return createChannelTable({
     dom,
     state,
-    log: { setStatus() {}, logDebug() {} },
+    log: { setStatus() {}, logDebug(line) { debug.push(line); } },
     // render() reports the selection outward; the bulk editor is what listens.
     actions: { channelSelectionChanged() {} },
+    // With no sessionId, no radio is selected: the runtime is asked with an
+    // empty session id.
+    session: { idOf: async (handle) => handle?.id ?? "", isCurrent: (handle) => state.radioSession === handle },
   });
 }
 
@@ -60,7 +81,7 @@ async function tableWithMetadata(columns, rows = []) {
 // input (what the radio transmits) and `ctcssRx` its access tone.
 const SR4X = {
   qra: "SR4X",
-  mode: "fm",
+  modes: ["fm"],
   qrgRx: 145.0,
   qrgTx: 145.6,
   ctcssRx: "88.5",
@@ -195,7 +216,7 @@ test("a repeater imported before a radio was picked passes that radio's prefligh
   const schema = await harness.runPythonJson("json.dumps(get_default_schema())");
   const table = await tableWithMetadata(schema.columns);
 
-  const { rows } = buildRsgbRows(
+  const { rows } = await table.buildRows((hooks) => rsgbRows(
     [{
       record: {
         repeater: "GB3XP", tx: 145687500, rx: 145087500,
@@ -203,9 +224,9 @@ test("a repeater imported before a radio was picked passes that radio's prefligh
       },
       distanceKm: 12,
     }],
-    table.rowBuilderHooks(),
+    hooks,
     { modes: ["A"] },
-  );
+  ));
   assert.equal(rows[0].Power, "50W", "honest under the schema that built it");
   rows[0].Location = "0";
 
@@ -221,10 +242,13 @@ test("a repeater imported before a radio was picked passes that radio's prefligh
   assert.equal(rejected.valid, false, "the level is a word this radio does not speak");
   assert.match(rejected.issues[0].message, /Power '50W' is not supported/);
 
-  // Selecting the radio is what resolves it: the label goes, the channel stays.
-  const withRows = await tableWithMetadata(uv5r.columns, rows);
-  assert.equal(withRows.dropUnsupportedPowerValues(), 1);
-  assert.equal(rows[0].Power, "");
+  // Selecting the radio is what resolves it: the level becomes the radio's
+  // closest one (High, 4W, for 50W), and the channel stays.
+  const withRows = await tableWithMetadata(uv5r.columns, rows, null, {
+    sessionId: await harness.session("uv5r", "BaofengUV5RGeneric"),
+  });
+  assert.equal(await withRows.adoptPowerLevels(schema), 1);
+  assert.equal(rows[0].Power, "High");
   assert.equal(rows[0].Frequency, "145.687500", "nothing else is touched");
 
   const accepted = await harness.runPythonJson(
@@ -242,21 +266,57 @@ test("a power level the radio does publish survives the schema swap", async () =
     rows,
   );
 
-  assert.equal(table.dropUnsupportedPowerValues(), 0);
+  assert.equal(await table.adoptPowerLevels(null), 0);
   assert.equal(rows[0].Power, "High");
 });
 
 test("a driver that publishes no power levels measures nothing", async () => {
   // 99 driver classes advertise none. An empty list is not evidence that a
-  // row's level is wrong, so nothing is cleared.
+  // row's level is wrong, so nothing is moved.
   const rows = [{ Power: "5.0W" }];
   const table = await tableWithMetadata(
     { Power: { kind: "enum", editable: true, options: [] } },
     rows,
   );
 
-  assert.equal(table.dropUnsupportedPowerValues(), 0);
+  assert.equal(await table.adoptPowerLevels(null), 0);
   assert.equal(rows[0].Power, "5.0W");
+});
+
+test("a level another driver named moves to the closest one by the watts that driver gave it", async () => {
+  // A codeplug edited under one radio, then another selected: "Mid" means
+  // nothing to a KG-1000G Plus (L 1W, M 20W, H 50W), but the schema it was
+  // built under says it stood for 20W, which is that radio's M. A label
+  // nothing gives a wattage for has no closest level and is cleared, rather
+  // than failing the upload; one the radio has is not touched.
+  const harness = await sharedHarness();
+  await ensureModule(harness, "kguv980p");
+  const sessionId = await harness.session("kguv980p", "KG1000GPlusRadio");
+  const kg = await harness.runPythonJson("json.dumps(get_radio_column_metadata(_sid))", { _sid: sessionId });
+  const rows = [
+    { Location: "1", Frequency: "145.500000", Power: "Mid" },
+    { Location: "2", Frequency: "145.525000", Power: "5.0W" },
+    { Location: "3", Frequency: "145.550000", Power: "Turbo" },
+    { Location: "4", Frequency: "145.575000", Power: "H" },
+  ];
+  const previous = {
+    columns: {
+      Power: {
+        kind: "enum",
+        options: ["Low", "Mid", "High"],
+        optionWatts: { Low: "1.0W", Mid: "20W", High: "50W" },
+      },
+    },
+  };
+  const debug = [];
+  const table = await tableWithMetadata(kg.columns, rows, null, { sessionId, debug });
+
+  assert.equal(await table.adoptPowerLevels(previous), 3);
+  assert.deepEqual(rows.map((row) => row.Power), ["M", "L", "", "H"]);
+  // Said out loud: the batch, then each channel with what it was measured by.
+  assert.ok(debug.some((line) => /^RADIO POWER 3 channel\(s\)/.test(line)), debug.join("\n"));
+  assert.ok(debug.some((line) => /channel=1 column=Power: M is this radio's closest level to 20W$/.test(line)));
+  assert.ok(debug.some((line) => /channel=3 column=Power: Turbo is not a level this radio has/.test(line)));
 });
 
 test("the startup schema imports every repeater a directory offers", async () => {
@@ -264,7 +324,7 @@ test("the startup schema imports every repeater a directory offers", async () =>
   const schema = await harness.runPythonJson("json.dumps(get_default_schema())");
   const table = await tableWithMetadata(schema.columns);
 
-  const { rows, skipped } = buildPrzemiennikiRows([SR4X], table.rowBuilderHooks());
+  const { rows, skipped } = await table.buildRows((hooks) => rxfRows([SR4X], hooks));
 
   assert.deepEqual(skipped, []);
   assert.equal(rows[0].Frequency, "145.600000");
@@ -275,8 +335,8 @@ test("the startup schema imports every repeater a directory offers", async () =>
 });
 
 test("loadEmptySchema installs the whole schema, not just its headers", async () => {
-  const { document } = installFakeDom();
-  const { createUiController } = await import("../../web/js/ui.js");
+  const { document } = installIndexPage();
+  const { createUiController } = await import("../../web/js/ui.ts");
   const ui = createUiController();
   const schema = {
     headers: ["Location", "Name", "Frequency", "Mode"],
@@ -300,19 +360,20 @@ test("loadEmptySchema installs the whole schema, not just its headers", async ()
   // Inserting a channel with no radio selected is the observable proof that
   // the columns landed: the Mode cell is the driver's picker on its documented
   // default rather than a free-text box.
-  document.querySelector("#channel-insert").dispatchEvent({ type: "click" });
+  document.querySelector("#channel-insert").dispatchEvent(domEvent({ type: "click" }));
   const modeCell = channelRows(document)[0].children[3].children[0];
   assert.equal(modeCell.tagName, "SELECT");
   assert.equal(modeCell.value, "FM");
 });
 
-test("selecting a radio is what clears a power level it cannot hold", async () => {
-  // The seam the unit tests above cannot see: dropUnsupportedPowerValues is
-  // correct on its own, but nothing proved applyRadioMetadata calls it, so
-  // deleting that call would leave the fix out of the running app with every
-  // test still green.
-  const { document } = installFakeDom();
-  const { createUiController } = await import("../../web/js/ui.js");
+test("selecting a radio is what moves a power level it cannot hold to its closest one", async () => {
+  // The seam the unit tests above cannot see: adoptPowerLevels is correct on
+  // its own, but nothing proved applyRadioMetadata calls it, so deleting that
+  // call would leave the fix out of the running app with every test still
+  // green. The runtime's rule is stubbed here (the tests above run the real
+  // one); what matters is that the radio change asks it, for the 50W row.
+  const { document } = installIndexPage();
+  const { createUiController } = await import("../../web/js/ui.ts");
   const ui = createUiController();
   const headers = ["Location", "Name", "Frequency", "Power"];
 
@@ -324,7 +385,7 @@ test("selecting a radio is what clears a power level it cannot hold", async () =
     }),
     getRuntimeInfo: async () => ({ chirpRevision: "test-revision" }),
     // The generic schema a channel is built under: its levels are the CSV
-    // driver's placeholders, and 50W is the one buildRsgbRows matches there.
+    // driver's placeholders, and 50W is the one the repeater row builder matches there.
     getDefaultSchema: async () => ({
       headers,
       columns: {
@@ -343,10 +404,16 @@ test("selecting a radio is what clears a power level it cannot hold", async () =
     getRadioSettings: async () => ({
       supported: false, available: false, requiresImage: false, message: "", groups: [],
     }),
+    // One's closest level to 50W, as the runtime would answer for it.
+    normalizeAndValidateRows: fakeRowCheck({
+      verdict: (_column, value, _previous, { closestPower }) => (closestPower
+        ? { value: "High", accepted: true, note: `High is this radio's closest level to ${value}` }
+        : { value, accepted: true }),
+    }).normalizeAndValidateRows,
   }));
   await ui.init(true);
 
-  document.querySelector("#channel-insert").dispatchEvent({ type: "click" });
+  document.querySelector("#channel-insert").dispatchEvent(domEvent({ type: "click" }));
   assert.equal(channelRows(document)[0].children[3].children[0].value, "50W");
 
   selectRadioBySearch(document, "Acme One");
@@ -354,33 +421,30 @@ test("selecting a radio is what clears a power level it cannot hold", async () =
 
   // A row that kept its stale label renders it: bindCellEditor appends an
   // option for a value outside the driver's list and selects it, so "50W"
-  // surviving here is exactly what an unwired clear would look like. (A
-  // cleared cell reads as the fake DOM's empty-select convention — its first
-  // option — rather than the browser's "", which is what the real grid shows.)
+  // surviving here is exactly what an unwired radio change would look like.
   const powerCell = channelRows(document)[0].children[3].children[0];
-  assert.notEqual(powerCell.value, "50W", "the label this radio cannot hold is gone");
+  assert.equal(powerCell.value, "High", "the level this radio cannot hold became its closest");
   assert.deepEqual(
-    powerCell.children.map((option) => option.value),
+    Array.from(powerCell.children).map((option) => option.value),
     ["High", "Low"],
     "and it left no option behind for itself",
   );
-  assert.match(
-    document.querySelector("#debug-output").value,
-    /RADIO POWER cleared on 1 channel\(s\)/,
-    "an edit the user can see has to be said out loud",
-  );
+  const debug = document.querySelector("#debug-output").value;
+  assert.match(debug, /RADIO POWER 1 channel\(s\) carry a level/, "an edit the user can see has to be said out loud");
+  assert.match(debug, /column=Power: High is this radio's closest level to 50W/);
 });
 
 // Everything below is the state before the startup schema resolves, and after
 // a CSV load whose headers come from the file: headers in place, no columns
-// behind them. setRowValue writes anything through there, so findEnumOption
-// has to agree — reading the absent option list as "the radio refuses this"
-// is what made every builder skip every record it was handed.
+// behind them in the grid. The runtime still checks each write against the
+// default schema, which is permissive, so findEnumOption has to agree that an
+// absent option list constrains nothing — reading it as "the radio refuses
+// this" is what made every builder skip every record it was handed.
 
 test("a przemienniki query with no column metadata inserts its repeaters", async () => {
   const table = await tableWithMetadata();
 
-  const { rows, skipped } = buildPrzemiennikiRows([SR4X], table.rowBuilderHooks());
+  const { rows, skipped } = await table.buildRows((hooks) => rxfRows([SR4X], hooks));
 
   assert.deepEqual(skipped, [], "nothing constrains the row, so nothing may be dropped");
   assert.equal(rows.length, 1);
@@ -396,7 +460,7 @@ test("a przemienniki query with no column metadata inserts its repeaters", async
 test("an RSGB query with no column metadata inserts its repeaters", async () => {
   const table = await tableWithMetadata();
 
-  const { rows, skipped } = buildRsgbRows(
+  const { rows, skipped } = await table.buildRows((hooks) => rsgbRows(
     [{
       record: {
         repeater: "GB3XP", tx: 145687500, rx: 145087500,
@@ -404,16 +468,16 @@ test("an RSGB query with no column metadata inserts its repeaters", async () => 
       },
       distanceKm: 12,
     }],
-    table.rowBuilderHooks(),
+    hooks,
     { modes: ["A"] },
-  );
+  ));
 
   assert.deepEqual(skipped, []);
   assert.equal(rows.length, 1);
   assert.equal(rows[0].Frequency, "145.687500");
   assert.equal(rows[0].Tone, "Tone");
   assert.equal(rows[0].rToneFreq, "77.0");
-  // The record carries no txbw, which findRsgbMode reads as narrow, so its
+  // The record carries no txbw, which rsgbToRepeaterRecord reads as narrow, so its
   // analogue ranking starts at NFM — the first choice, as everywhere else here.
   assert.equal(rows[0].Mode, "NFM");
 });
@@ -421,7 +485,7 @@ test("an RSGB query with no column metadata inserts its repeaters", async () => 
 test("a band-plan preset with no column metadata still gets its mode", async () => {
   const table = await tableWithMetadata();
 
-  const rows = buildPmr446Rows(table.rowBuilderHooks());
+  const rows = await table.buildRows(buildPmr446Rows);
 
   assert.equal(rows.length, 16);
   assert.equal(rows[0].Mode, "NFM", "the first choice the preset ranks");
@@ -430,17 +494,42 @@ test("a band-plan preset with no column metadata still gets its mode", async () 
 test("a selected radio still constrains what an import may write", async () => {
   // The relaxation must not turn the driver check off: this radio's tables are
   // the ones that decide, and they lack both the repeater's mode and its tone.
+  // The tone verdict is the runtime's (normalize_cell in
+  // web/python/webchirp_bridge/row_normalization.py, pinned by
+  // tests/channels/row-normalization.mjs); this stand-in gives the answer that
+  // radio's table would, which is enough to prove the builder heeds it.
+  const calls = [];
+  const runtimeApi = {
+    async normalizeAndValidateRows({ rows }) {
+      calls.push(rows);
+      return {
+        rows: rows.map(({ row, edits }) => {
+          const current = { ...row };
+          return {
+            cells: edits.map(({ column, value }) => {
+              const refused = column === "rToneFreq" && !["67.0", "94.8"].includes(value);
+              current[column] = refused ? String(current[column] ?? "") : value;
+              return { column, value: current[column], accepted: !refused, note: "" };
+            }),
+            issues: [],
+            warnings: [],
+          };
+        }),
+      };
+    },
+  };
   const table = await tableWithMetadata({
     Frequency: { kind: "freq", editable: true, bands: [[144000000, 148000000]] },
     Tone: { kind: "enum", editable: true, options: ["", "Tone", "TSQL", "Cross"] },
     rToneFreq: { kind: "enum", editable: true, options: ["67.0", "94.8"] },
     Mode: { kind: "enum", editable: true, options: ["DV"] },
-  });
+  }, [], runtimeApi);
 
-  const { rows, skipped } = buildPrzemiennikiRows([SR4X], table.rowBuilderHooks());
+  const { rows, skipped } = await table.buildRows((hooks) => rxfRows([SR4X], hooks));
 
   assert.deepEqual(rows, []);
   assert.deepEqual(skipped, [{ repeater: "SR4X", reason: "tone", tone: "88.5" }]);
+  assert.equal(calls.length, 1, "one runtime call answered every write the first run made");
 });
 
 test("a driver that publishes an empty option list still means 'cannot'", async () => {

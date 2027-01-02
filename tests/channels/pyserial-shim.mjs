@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { listRegisteredRadios, readImage, sharedHarness } from "../support/chirp.mjs";
+import { listRegisteredRadios, readCatalog, readImage, sharedHarness } from "../support/chirp.mjs";
 
 // Drivers that import pyserial at module scope. Without the serial shim in
 // runtime_bridge.py they raise ModuleNotFoundError in Pyodide and silently
@@ -35,6 +35,34 @@ test("TG-UV2+ registers and is listed by list_registered_radios", async () => {
   assert.ok(tguv2p, "tg_uv2p:QuanshengTGUV2P missing from registered radios");
   assert.equal(tguv2p.vendor, "Quansheng");
   assert.equal(tguv2p.model, "TG-UV2+");
+});
+
+// FINDINGS idrp-never-registers (CHIRP pin d99bb227): idrp.IDRPx000V has no
+// @directory.register upstream, so it is absent from desktop CHIRP's radio
+// list too. The shim makes the module import (above); nothing makes it
+// register, and the committed catalog has no entry for it. This test will fail
+// once upstream registers the class; then remove the FINDINGS entry and this
+// test, and regenerate the catalog.
+test("upstream idrp imports but never registers, so the catalog lacks it", async () => {
+  const harness = await sharedHarness();
+  const radios = await listRegisteredRadios(harness, ["idrp"]);
+  assert.deepEqual(radios, [], "idrp registered a radio with CHIRP's directory");
+  const directory = await harness.runPythonJson(`
+from chirp import directory as _directory
+_idrp = importlib.import_module("chirp.drivers.idrp")
+json.dumps({
+    "classDefined": isinstance(getattr(_idrp, "IDRPx000V", None), type),
+    "registered": _idrp.IDRPx000V in _directory.DRV_TO_RADIO.values(),
+})
+`);
+  assert.deepEqual(directory, { classDefined: true, registered: false });
+
+  const catalog = await readCatalog();
+  assert.deepEqual(
+    catalog.filter((radio) => radio.module === "idrp").map((radio) => radio.key),
+    [],
+    "web/radio-catalog.json lists an idrp radio",
+  );
 });
 
 test("upstream Quansheng TG-UV2+ image loads and detects its driver", async () => {
@@ -85,6 +113,37 @@ json.dumps({
   assert.equal(result.bytearrayWritten, 3);
   assert.equal(result.strWritten, 7);
   assert.equal(result.emptyWritten, 0);
+});
+
+// pyserial's read(size) returns b"" for a size of 0 or less without touching
+// the port. kguv920pa reads a frame body of the length its header gives, then
+// the checksum byte; a zero-length body read here took the checksum, and the
+// checksum read then timed out (issue #354).
+test("shim pipe read() of nothing returns b'' without reading the port", async (t) => {
+  const harness = await sharedHarness();
+  const counts = [];
+  harness.serialBridge.readBytes = async (count) => {
+    counts.push(count);
+    return [0x5a];
+  };
+  t.after(() => {
+    // The stub's own readBytes is on its prototype.
+    delete harness.serialBridge.readBytes;
+  });
+
+  const result = await harness.runPythonJson(
+    `
+_pipe = WebSerialPipe()
+json.dumps({
+  "zero": list(_pipe.read(0)),
+  "negative": list(_pipe.read(-1)),
+  "one": list(_pipe.read(1)),
+})
+    `,
+  );
+
+  assert.deepEqual(result, { zero: [], negative: [], one: [0x5a] });
+  assert.deepEqual(counts, [1], "only the one-byte read may reach the port");
 });
 
 test("puxing_px888k pipewrite accepts the shim pipe", async () => {

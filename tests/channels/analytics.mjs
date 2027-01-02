@@ -5,13 +5,18 @@ import path from "node:path";
 
 import {
   ANALYTICS_HOSTS,
+  CONSENT_KEY,
   MEASUREMENT_ID,
+  REPLAY_LIMIT,
   bindInstallTracking,
+  deferAnalytics,
   detectDisplayMode,
   initAnalytics,
   isAnalyticsHost,
+  replayDeferredAnalytics,
+  setAnalyticsConsent,
   trackEvent,
-} from "../../web/js/analytics.js";
+} from "../../web/js/analytics.ts";
 import { makeWindow } from "../support/fake-window.mjs";
 import { htmlPages, repoRoot, webDir } from "../support/repo-paths.mjs";
 
@@ -22,7 +27,7 @@ import { htmlPages, repoRoot, webDir } from "../support/repo-paths.mjs";
 // hard: a dev server or a fork's Pages site reporting into the shared property
 // is silent when it happens and unfixable afterwards, since GA4 does not let
 // you delete events you wish you had not collected.
-const ANALYTICS_MODULE = fs.readFileSync(path.join(webDir, "js", "analytics.js"), "utf8");
+const ANALYTICS_MODULE = fs.readFileSync(path.join(webDir, "js", "analytics.ts"), "utf8");
 
 // dataLayer holds arguments objects, not arrays.
 function calls(win) {
@@ -31,6 +36,15 @@ function calls(win) {
 
 function eventsNamed(win, name) {
   return calls(win).filter((call) => call[0] === "event" && call[1] === name);
+}
+
+// A fake window whose visitor accepted analytics on an earlier page, which is
+// the state every test below the consent gate starts from. The gate itself is
+// tested on the real pages in analytics-consent.mjs.
+function consentedWindow(options) {
+  const win = makeWindow(options);
+  win.localStorage.setItem(CONSENT_KEY, "granted");
+  return win;
 }
 
 test("display mode reports the most app-like match", () => {
@@ -50,11 +64,11 @@ test("display mode reports the most app-like match", () => {
 });
 
 test("init attaches the launch context to config, never to a bare set", () => {
-  const win = makeWindow({ displayModes: ["standalone"] });
+  const win = consentedWindow({ displayModes: ["standalone"] });
   initAnalytics(win);
 
   const commands = calls(win).map((call) => call[0]);
-  assert.deepEqual(commands, ["js", "config"]);
+  assert.deepEqual(commands, ["consent", "consent", "js", "config"]);
 
   const [, id, params] = calls(win).find((call) => call[0] === "config");
   assert.equal(id, MEASUREMENT_ID);
@@ -73,16 +87,13 @@ test("only the production deployment reports", () => {
   assert.deepEqual([...ANALYTICS_HOSTS].sort(), [
     "codeplug.org",
     "webchirp.org",
-    "www.codeplug.org",
   ]);
   assert.equal(isAnalyticsHost(makeWindow({ hostname: "codeplug.org" })), true);
-  // CNAME points at the apex, so an unredirected www visitor is real traffic.
-  assert.equal(isAnalyticsHost(makeWindow({ hostname: "www.codeplug.org" })), true);
-  // The second production name for the same deployment. Its apex only: that
-  // domain is served on the apex and its www redirects there, so a hit is
-  // always reported as the apex by the time this runs.
+  // The second production name for the same deployment. Apex only: neither
+  // www name resolves, so no hit can ever carry one.
   assert.equal(isAnalyticsHost(makeWindow({ hostname: "webchirp.org" })), true);
   assert.equal(isAnalyticsHost(makeWindow({ hostname: "www.webchirp.org" })), false);
+  assert.equal(isAnalyticsHost(makeWindow({ hostname: "www.codeplug.org" })), false);
   assert.equal(isAnalyticsHost(makeWindow({ hostname: "localhost" })), false);
   assert.equal(isAnalyticsHost(makeWindow({ hostname: "jasiek.github.io" })), false);
   // Not a suffix match: a lookalike domain must not inherit the property.
@@ -92,8 +103,8 @@ test("only the production deployment reports", () => {
 });
 
 test("the allowlist covers the domain the site is actually served from", () => {
-  // CNAME is what GitHub Pages serves the app on. If the domain ever moves and
-  // the allowlist is not moved with it, analytics goes silent — the failure
+  // CNAME is the domain the app is served on (webchirp-hosting points the same
+  // name at Cloudflare Pages). If the domain ever moves and the allowlist is not moved with it, analytics goes silent — the failure
   // that would otherwise take months to notice.
   const cname = fs.readFileSync(path.join(repoRoot, "CNAME"), "utf8").trim();
   assert.ok(ANALYTICS_HOSTS.includes(cname), `CNAME is ${cname}, which ANALYTICS_HOSTS does not include`);
@@ -110,8 +121,18 @@ test("nothing at all happens off the production host", () => {
   assert.equal(win.listenerCount("appinstalled"), 0);
 });
 
-test("the vendor tag is requested by the module, once, on the production host", () => {
+test("a first visit requests nothing until the visitor accepts", () => {
   const win = makeWindow();
+  assert.equal(initAnalytics(win), null);
+  assert.deepEqual(win.injected, []);
+  assert.equal(win.gtag, undefined);
+  setAnalyticsConsent("granted", win);
+  assert.equal(win.injected.length, 1);
+  assert.equal(win.localStorage.getItem(CONSENT_KEY), "granted");
+});
+
+test("the vendor tag is requested by the module, once, on the production host", () => {
+  const win = consentedWindow();
   initAnalytics(win);
   assert.equal(win.injected.length, 1);
   assert.equal(win.injected[0].src, `https://www.googletagmanager.com/gtag/js?id=${MEASUREMENT_ID}`);
@@ -121,17 +142,17 @@ test("the vendor tag is requested by the module, once, on the production host", 
 test("init is inert without a window and keeps an existing gtag", () => {
   assert.equal(initAnalytics(null), null);
 
-  const win = makeWindow();
+  const win = consentedWindow();
   const seen = [];
   win.gtag = (...args) => seen.push(args);
   initAnalytics(win);
   // A gtag already on the page (a manually pasted snippet, say) must not be
   // replaced, or its dataLayer and ours diverge.
-  assert.deepEqual(seen.map((call) => call[0]), ["js", "config"]);
+  assert.deepEqual(seen.map((call) => call[0]), ["consent", "consent", "js", "config"]);
 });
 
 test("trackEvent forwards params and reports when analytics is absent", () => {
-  const win = makeWindow({ displayModes: ["standalone"] });
+  const win = consentedWindow({ displayModes: ["standalone"] });
   initAnalytics(win);
   assert.equal(trackEvent("radio_download", { radio: "Baofeng UV-5R" }, win), true);
   // Every event carries the launch context, since config parameters cannot be
@@ -159,7 +180,7 @@ test("trackEvent forwards params and reports when analytics is absent", () => {
 });
 
 test("an install prompt is measured without suppressing the browser's own", () => {
-  const win = makeWindow({ displayModes: ["browser"] });
+  const win = consentedWindow({ displayModes: ["browser"] });
   initAnalytics(win);
 
   let prevented = false;
@@ -172,14 +193,14 @@ test("an install prompt is measured without suppressing the browser's own", () =
   const [prompt] = eventsNamed(win, "pwa_install_prompt");
   assert.ok(prompt, "beforeinstallprompt sent no event");
   assert.equal(prompt[2].display_mode, "browser");
-  // Cancelling belongs to web/js/install-prompt.js, which index.html loads and
+  // Cancelling belongs to web/js/install-prompt.ts, which index.html loads and
   // about.html does not. If this module started cancelling too, about.html
   // would lose the browser's install UI with nothing to replace it.
   assert.equal(prevented, false);
 });
 
 test("the install choice is measured once the user answers", async () => {
-  const win = makeWindow();
+  const win = consentedWindow();
   initAnalytics(win);
 
   win.dispatch("beforeinstallprompt", {
@@ -195,7 +216,7 @@ test("the install choice is measured once the user answers", async () => {
 });
 
 test("a prompt event without userChoice is survivable", () => {
-  const win = makeWindow();
+  const win = consentedWindow();
   initAnalytics(win);
   assert.doesNotThrow(() => win.dispatch("beforeinstallprompt", { preventDefault() {} }));
   assert.doesNotThrow(() => win.dispatch("beforeinstallprompt", undefined));
@@ -203,7 +224,7 @@ test("a prompt event without userChoice is survivable", () => {
 });
 
 test("appinstalled reports the mode the install happened from", () => {
-  const win = makeWindow({ displayModes: ["browser"] });
+  const win = consentedWindow({ displayModes: ["browser"] });
   initAnalytics(win);
   win.dispatch("appinstalled", {});
 
@@ -221,7 +242,7 @@ test("every page loads analytics exactly once, and only through the module", () 
   for (const page of htmlPages) {
     const html = fs.readFileSync(path.join(webDir, page), "utf8");
 
-    const modules = html.match(/<script type="module" src="\.\/js\/analytics\.js"><\/script>/g) || [];
+    const modules = html.match(/<script type="module" src="\.\/js\/analytics\.ts"><\/script>/g) || [];
     assert.equal(modules.length, 1, `${page} should load the analytics module once`);
 
     // A static loader tag would fetch the vendor script on every fork and dev
@@ -245,4 +266,87 @@ test("the encoding declaration stays inside the first 1024 bytes", () => {
     const at = html.indexOf("charset");
     assert.ok(at >= 0 && at < 1024, `${page} declares its encoding at byte ${at}`);
   }
+});
+
+// --- offline replay ----------------------------------------------------------
+
+// Two pages of one browser: an offline one and a later online one, sharing
+// localStorage the way two loads of the same origin do.
+function offlineThenOnline() {
+  const offline = consentedWindow({ displayModes: ["standalone"] });
+  initAnalytics(offline);
+  const online = makeWindow();
+  online.localStorage = offline.localStorage;
+  initAnalytics(online);
+  return { offline, online };
+}
+
+test("an offline page's events are queued, those tracked before it knew included", () => {
+  const { offline } = offlineThenOnline();
+  trackEvent("app_ready", {}, offline);
+  assert.equal(deferAnalytics(offline), true);
+  assert.equal(trackEvent("radio_upload_success", { radio: "Baofeng UV-5R" }, offline), false, "not sent");
+  assert.deepEqual(eventsNamed(offline, "app_ready"), [], "moved out, so gtag.js cannot send it too");
+  assert.deepEqual(eventsNamed(offline, "radio_upload_success"), []);
+  assert.ok(calls(offline).some((call) => call[0] === "config"), "only events move; the config stays");
+  const queue = JSON.parse(offline.localStorage.getItem("webchirp-analytics-replay"));
+  assert.deepEqual(queue.events.map((event) => event.name), ["app_ready", "radio_upload_success"]);
+  assert.equal(queue.events[1].params.display_mode, "standalone", "the launch context is kept as it was");
+});
+
+test("the next online page replays them in order, marked, with a summary, once", () => {
+  const { offline, online } = offlineThenOnline();
+  deferAnalytics(offline);
+  trackEvent("radio_download_success", { radio: "Baofeng UV-5R" }, offline);
+  trackEvent("radio_upload_success", { radio: "Baofeng UV-5R" }, offline);
+
+  assert.equal(replayDeferredAnalytics(online), 2);
+  const sent = calls(online).filter((call) => call[0] === "event");
+  assert.deepEqual(sent.map((call) => call[1]), ["radio_download_success", "radio_upload_success", "offline_replay"]);
+  assert.deepEqual(sent[1][2], {
+    display_mode: "standalone",
+    radio: "Baofeng UV-5R",
+    delivery: "offline_replay",
+  });
+  assert.deepEqual(sent[2][2], { display_mode: "browser", event_count: 2, dropped_count: 0 });
+  assert.equal(replayDeferredAnalytics(online), 0, "a queue is sent once");
+});
+
+test("past the limit the oldest events go, and the summary says how many", () => {
+  const { offline, online } = offlineThenOnline();
+  deferAnalytics(offline);
+  for (let i = 0; i < REPLAY_LIMIT + 10; i++) {
+    trackEvent("channel_extra_opened", { channel_count: i }, offline);
+  }
+  assert.equal(replayDeferredAnalytics(online), REPLAY_LIMIT);
+  const sent = eventsNamed(online, "channel_extra_opened");
+  assert.equal(sent[0][2].channel_count, 10, "the newest are kept");
+  assert.deepEqual(eventsNamed(online, "offline_replay")[0][2].dropped_count, 10);
+});
+
+test("an offline page does not replay, and off the production host nothing queues", () => {
+  const { offline } = offlineThenOnline();
+  deferAnalytics(offline);
+  trackEvent("radio_selected", {}, offline);
+  assert.equal(replayDeferredAnalytics(offline), 0);
+
+  const fork = makeWindow({ hostname: "someone.github.io" });
+  initAnalytics(fork);
+  assert.equal(deferAnalytics(fork), false);
+  assert.equal(fork.localStorage.getItem("webchirp-analytics-replay"), null);
+});
+
+test("without storage the page reports live, and a corrupt queue is ignored", () => {
+  // Without storage the answer holds for the page it was given on.
+  const bare = makeWindow({ storage: false });
+  initAnalytics(bare);
+  setAnalyticsConsent("granted", bare);
+  assert.equal(deferAnalytics(bare), false);
+  assert.equal(trackEvent("app_ready", {}, bare), true);
+
+  const { online } = offlineThenOnline();
+  online.localStorage.setItem("webchirp-analytics-replay", "{not json");
+  assert.equal(replayDeferredAnalytics(online), 0);
+  online.localStorage.setItem("webchirp-analytics-replay", JSON.stringify({ events: [{ name: 7 }, { name: "ok", params: {} }] }));
+  assert.equal(replayDeferredAnalytics(online), 1, "only well-formed entries are replayed");
 });

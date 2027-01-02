@@ -6,12 +6,11 @@ import {
   createCallsignLookup,
   parseLookupXml,
   pickLookupEntry,
-} from "../../web/js/callsign-lookup.js";
-import { installFakeDom } from "../support/fake-dom.mjs";
-import { fakeXmlGlobals } from "../support/fake-xml.mjs";
+} from "../../web/js/callsign-lookup.ts";
+import { installIndexPage } from "../support/index-page.mjs";
 
-// parseLookupXml runs on the browser's DOMParser, which node has not got.
-installFakeDom({ globals: fakeXmlGlobals() });
+// parseLookupXml runs on the browser's DOMParser, which the page supplies.
+installIndexPage();
 
 function entry({ qra = "GB3KI", rx = "145.0375", tx = "145.6375", latitude = "51.370400", longitude = "1.128900", qth = "" } = {}) {
   return `<repeater><qra>${qra}</qra><qth>${qth}</qth>`
@@ -51,7 +50,7 @@ test("parseLookupXml drops entries with no usable position", () => {
     entry({ qra: "GB3XX", latitude: "", longitude: "" }),
   ]));
   assert.equal(parsed.length, 1);
-  assert.equal(parsed[0].qra, "GB3AM");
+  assert.equal(parsed[0].name, "GB3AM");
   assert.equal(parsed[0].latitude, 51.65);
   assert.equal(parsed[0].longitude, -0.62);
 });
@@ -104,8 +103,8 @@ test("concurrent lookups of one callsign share a single request", async () => {
   const { fetchImpl, requested } = fakeFetch({ GB3KI: response([entry()]) });
   const { lookup } = createCallsignLookup("https://api.example.com/lookup", { fetchImpl });
   const [a, b] = await Promise.all([lookup("GB3KI"), lookup("gb3ki")]);
-  assert.equal(a[0].qra, "GB3KI");
-  assert.equal(b[0].qra, "GB3KI");
+  assert.equal(a[0].name, "GB3KI");
+  assert.equal(b[0].name, "GB3KI");
   assert.deepEqual(requested, ["https://api.example.com/lookup/GB3KI"]);
 });
 
@@ -117,7 +116,7 @@ test("a failed lookup is retried on the next hover rather than cached", async ()
   const { lookup } = createCallsignLookup("https://api.example.com/lookup", { fetchImpl });
   await assert.rejects(lookup("GB3KI"));
   bodies.GB3KI = response([entry()]);
-  assert.equal((await lookup("GB3KI"))[0].qra, "GB3KI");
+  assert.equal((await lookup("GB3KI"))[0].name, "GB3KI");
   assert.equal(requested.length, 2);
 });
 

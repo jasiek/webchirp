@@ -2,14 +2,14 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import "../support/register-cdn-imports.mjs";
 
-import { createDebugLog } from "../../web/js/ui/debug-log.js";
-import { initOptions, initSentry, resetSentryForTests } from "../../web/js/sentry.js";
-import { markBootstrapFailure } from "../../web/js/runtime-bootstrap.mjs";
-import { fakeDebugDom } from "../support/fake-dom.mjs";
+import { createDebugLog } from "../../web/js/ui/debug-log.ts";
+import { initOptions, initSentry, resetSentryForTests } from "../../web/js/sentry.ts";
+import { markBootstrapFailure } from "../../web/js/runtime-bootstrap.ts";
 import { fakeSentryTracing } from "../support/fake-sentry-tracing.mjs";
+import { debugPanelElements } from "../support/ui-interactions.mjs";
 
 test("debug output is folded initially and toggles both hidden regions together", () => {
-  const dom = fakeDebugDom();
+  const dom = debugPanelElements();
   const log = createDebugLog({ dom });
   log.bindEvents();
 
@@ -29,7 +29,7 @@ test("debug output is folded initially and toggles both hidden regions together"
 });
 
 test("routine logs stay folded but explicitly reported errors expand the panel", () => {
-  const dom = fakeDebugDom();
+  const dom = debugPanelElements();
   const log = createDebugLog({ dom });
   log.bindEvents();
 
@@ -49,10 +49,8 @@ test("routine logs stay folded but explicitly reported errors expand the panel",
 });
 
 test("a delayed clipboard failure reopens a panel collapsed while copying", async () => {
-  const navigatorDescriptor = Object.getOwnPropertyDescriptor(globalThis, "navigator");
-  Object.defineProperty(globalThis, "navigator", {
-    configurable: true,
-    value: {
+  const dom = debugPanelElements({
+    navigator: {
       clipboard: {
         async writeText() {
           throw new Error("Clipboard permission denied");
@@ -60,32 +58,22 @@ test("a delayed clipboard failure reopens a panel collapsed while copying", asyn
       },
     },
   });
+  const log = createDebugLog({ dom });
+  log.bindEvents();
+  dom.debugToggleEl.click();
 
-  try {
-    const dom = fakeDebugDom();
-    const log = createDebugLog({ dom });
-    log.bindEvents();
-    dom.debugToggleEl.click();
+  const copying = log.copyToClipboard();
+  dom.debugToggleEl.click();
+  assert.equal(dom.debugToggleEl.getAttribute("aria-expanded"), "false");
 
-    const copying = log.copyToClipboard();
-    dom.debugToggleEl.click();
-    assert.equal(dom.debugToggleEl.getAttribute("aria-expanded"), "false");
-
-    await copying;
-    assert.equal(dom.debugToggleEl.getAttribute("aria-expanded"), "true");
-    assert.match(dom.debugOutputEl.value, /DEBUG COPY ERROR/);
-    assert.match(dom.debugOutputEl.value, /Clipboard permission denied/);
-  } finally {
-    if (navigatorDescriptor) {
-      Object.defineProperty(globalThis, "navigator", navigatorDescriptor);
-    } else {
-      delete globalThis.navigator;
-    }
-  }
+  await copying;
+  assert.equal(dom.debugToggleEl.getAttribute("aria-expanded"), "true");
+  assert.match(dom.debugOutputEl.value, /DEBUG COPY ERROR/);
+  assert.match(dom.debugOutputEl.value, /Clipboard permission denied/);
 });
 
 // One failure must produce one Sentry event. A failed runtime bootstrap is
-// reported as a runtime crash by runtime-rpc.js and then returns through
+// reported as a runtime crash by web/js/runtime-rpc.ts and then returns through
 // whichever action was in flight, so reportActionError sees it a second time.
 
 function makeSentrySdk() {
@@ -119,9 +107,9 @@ test("a bootstrap failure returning through an action is captured only once", as
   const sdk = makeSentrySdk();
   await initSentry(makeSentryWindow(), { loadSdk: async () => sdk });
 
-  const log = createDebugLog({ dom: fakeDebugDom() });
+  const log = createDebugLog({ dom: debugPanelElements() });
 
-  // What runtime-rpc.js rethrows once it has already reported the crash.
+  // What web/js/runtime-rpc.ts rethrows once it has already reported the crash.
   const crash = markBootstrapFailure(new Error("RuntimeError: seeding failed"));
   log.reportActionError("Download", crash);
 
@@ -136,7 +124,7 @@ test("an ordinary action failure is still captured by the action funnel", async 
   const sdk = makeSentrySdk();
   await initSentry(makeSentryWindow(), { loadSdk: async () => sdk });
 
-  const log = createDebugLog({ dom: fakeDebugDom() });
+  const log = createDebugLog({ dom: debugPanelElements() });
   log.reportActionError("Download", new Error("Failed to fetch"));
 
   assert.equal(sdk.captured.length, 1);
@@ -145,7 +133,7 @@ test("an ordinary action failure is still captured by the action funnel", async 
 });
 
 test("runtime errors keep their message through debug output and Sentry when stacks omit it", async (t) => {
-  const { createRuntimeRpcClient } = await import("../../web/js/runtime-rpc.js?error-reporting-test");
+  const { createRuntimeRpcClient } = await import("../../web/js/runtime-rpc.ts?error-reporting-test");
   const original = new Error("Traceback (most recent call last):\nchirp.errors.InvalidDataError: No channels found");
   original.name = "PythonError";
   original.stack = "new_error@pyodide.asm.js:10:10028\n307@wasm-function[307]";
@@ -158,7 +146,7 @@ test("runtime errors keep their message through debug output and Sentry when sta
   t.after(resetSentryForTests);
   const sdk = makeSentrySdk();
   await initSentry(makeSentryWindow(), { loadSdk: async () => sdk });
-  const dom = fakeDebugDom();
+  const dom = debugPanelElements();
   const log = createDebugLog({ dom });
   const runtimeLines = [];
   const runtime = createRuntimeRpcClient({ logDebug: (line) => runtimeLines.push(line) });
@@ -188,7 +176,7 @@ test("input the form rejected is shown to the user and never captured", async ()
   await initSentry(makeSentryWindow(), { loadSdk: async () => sdk });
 
   const shown = [];
-  const dom = fakeDebugDom();
+  const dom = debugPanelElements();
   const log = createDebugLog({ dom, notice: { show: (options) => shown.push(options) } });
   log.reportActionRejected("RSGB ETCC query", new Error("Set a location first."));
 

@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { BrowserSerialBridge, createSerialRpcHandler } from "../../web/js/serial.js";
+import { BrowserSerialBridge } from "../../web/js/serial.ts";
+import {
+  SERIAL_PORT_OPEN_FAILED,
+  USB_INTERFACE_BUSY,
+  createSerialPortOpenFailedError,
+  createUsbInterfaceBusyError,
+} from "../../web/js/serial-errors.ts";
+import { createSerialRpcHandler } from "../../web/js/serial-globals.ts";
 import { makeEmitter, makeRecordingPort } from "../support/fake-serial.mjs";
 import { tick, withNavigator } from "../support/globals.mjs";
 
@@ -13,10 +20,14 @@ import { tick, withNavigator } from "../support/globals.mjs";
 
 // Open a bridge on a recording port; portOptions are makeRecordingPort's
 // (failOpenWhen, deliverOnCancel, deliverOnReopen model the reopen hazards).
+// The port goes to the bridge as itself, through a stand-in WebUSB provider,
+// so a test can change the capabilities it declares.
 async function openBridge(t, portOptions = {}) {
   const port = makeRecordingPort(portOptions);
-  withNavigator(t, { serial: makeEmitter({ requestPort: async () => port }) });
-  const bridge = new BrowserSerialBridge();
+  withNavigator(t, { usb: makeEmitter() });
+  const bridge = new BrowserSerialBridge({
+    createWebUsbSerial: () => ({ requestPort: async () => port }),
+  });
   const debug = [];
   bridge.onDebug = (msg) => debug.push(msg);
   await bridge.open(9600);
@@ -128,11 +139,63 @@ test("a reopen that cannot be undone leaves no zombie port behind", async (t) =>
   const { bridge } = await openBridge(t, {
     failOpenWhen: (options, attempt) => (attempt === 0 ? null : "device is gone"),
   });
+  const lost = [];
+  bridge.onPortLost = (info) => lost.push(info);
 
   await assert.rejects(() => bridge.reconfigure({ baudRate: 57600 }), /Could not reconfigure/);
 
   assert.equal(bridge.port, null);
   assert.equal(bridge.getPortInfo().connected, false);
+  // Reported like any other loss. Torn down in silence, the UI went on
+  // offering Upload against a bridge that held nothing.
+  assert.deepEqual(lost, [{ deviceName: "USB VID:PID 0x0403:0x6015", reason: "reconfigure" }]);
+});
+
+test("a refused reopen that puts the old settings back is not a loss", async (t) => {
+  const { bridge } = await openBridge(t, {
+    failOpenWhen: (options) => (options.baudRate === 57600 ? "unsupported baud rate" : null),
+  });
+  const lost = [];
+  bridge.onPortLost = (info) => lost.push(info);
+
+  await assert.rejects(() => bridge.reconfigure({ baudRate: 57600 }), /Could not reconfigure/);
+
+  assert.equal(lost.length, 0);
+});
+
+// Reporting drops a busy USB interface and a native port that would not open by
+// name alone, so the bridge's own sentence around a failed reopen must keep
+// that name, on both reopen paths.
+for (const [name, create] of [
+  [USB_INTERFACE_BUSY, () => createUsbInterfaceBusyError("PL2303: could not claim USB interface 0")],
+  [SERIAL_PORT_OPEN_FAILED, () => createSerialPortOpenFailedError("Failed to open serial port.")],
+]) {
+  test(`a reopen refused with ${name} keeps the failure's name`, async (t) => {
+    const reconfiguring = await openBridge(t, {
+      failOpenWhen: (options, attempt) => (attempt === 0 ? null : create()),
+    });
+    await assert.rejects(() => reconfiguring.bridge.reconfigure({ baudRate: 57600 }), (error) => {
+      assert.equal(error.name, name);
+      assert.match(error.message, /^Could not reconfigure the port \(baudRate\): /);
+      return true;
+    });
+
+    const rerating = await openBridge(t, {
+      failOpenWhen: (options, attempt) => (attempt === 0 ? null : create()),
+    });
+    await assert.rejects(() => rerating.bridge.applyBaudRate(57600), (error) => {
+      assert.equal(error.name, name);
+      assert.match(error.message, /^Could not reopen the serial port at 57600 baud: /);
+      return true;
+    });
+  });
+}
+
+test("any other reopen failure stays a plain Error", async (t) => {
+  const { bridge } = await openBridge(t, {
+    failOpenWhen: (options, attempt) => (attempt === 0 ? null : "device is gone"),
+  });
+  await assert.rejects(() => bridge.applyBaudRate(57600), { name: "Error" });
 });
 
 test("reconfigure refuses to run without an open port", async () => {
@@ -231,45 +294,6 @@ test("a chunk the reopened stream has ready is not overwritten by the kept bytes
   assert.deepEqual(Array.from(bridge.readBuffer), [0x06, 0x42]);
 });
 
-// The four WebUSB chip drivers program the line at 8N1 and read none of open()'s
-// framing options, so honouring a driver's parity or stop-bit change is
-// something only a native Web Serial port (or the CDC polyfill) can do. The
-// bridge has to refuse rather than reopen and claim success -- wrong framing
-// corrupts every byte, and the clone would fail on garbage naming nothing.
-test("an adapter that cannot change framing refuses instead of pretending", async (t) => {
-  const { bridge, port } = await openBridge(t);
-  port.supportsFraming = false;
-  const opens = port.opens.length;
-
-  await assert.rejects(
-    () => bridge.reconfigure({ parity: "even" }),
-    /cannot change parity: it runs at 8N1 only/,
-  );
-  assert.equal(port.opens.length, opens, "the port must not have been reopened");
-});
-
-test("such an adapter still takes a baud-rate change", async (t) => {
-  const { bridge, port } = await openBridge(t);
-  port.supportsFraming = false;
-
-  const res = await bridge.reconfigure({ baudRate: 57600 });
-
-  assert.equal(res.reconfigured, true);
-  assert.equal(port.opens.at(-1).baudRate, 57600);
-});
-
-// Every in-repo WebUSB chip driver must declare the limitation, or the refusal
-// above silently stops applying to it.
-test("each WebUSB chip driver declares that it cannot change framing", async () => {
-  const drivers = [
-    ["../../web/js/ftdi-webusb.js", "FtdiSerialPort"],
-    ["../../web/js/pl2303-webusb.js", "Pl2303SerialPort"],
-    ["../../web/js/ch340-webusb.js", "Ch340SerialPort"],
-    ["../../web/js/cp2102-webusb.js", "Cp2102SerialPort"],
-  ];
-  for (const [path, className] of drivers) {
-    const mod = await import(path);
-    const port = new mod[className]({});
-    assert.equal(port.supportsFraming, false, `${className} must declare supportsFraming`);
-  }
-});
+// Whether a port that declares framing: false refuses a framing change -- and
+// still takes a rate change -- is a case of
+// tests/webusb/serial-transport-conformance.mjs, run against every transport.

@@ -1,7 +1,7 @@
 // Run only in a child process: closing a Sentry client does not undo its global
 // instrumentation. Exercise the declared browser SDK through its public API.
 import assert from "node:assert/strict";
-import { createTracingOptions } from "../../web/js/sentry-tracing.js";
+import { createTracingOptions } from "../../web/js/sentry-tracing.ts";
 
 const requests = [];
 globalThis.location = { href: "https://codeplug.org/", origin: "https://codeplug.org" };
@@ -25,9 +25,9 @@ try {
   // Choose a sampled trace deterministically while keeping the production rate.
   const scope = Sentry.getCurrentScope();
   scope.setPropagationContext({ ...scope.getPropagationContext(), sampleRand: 0 });
-  await fetch("https://api.codeplug.org/repeaterbook?q=London&lat=51.5074", { headers: { Accept: "application/json" } });
-  await fetch(new Request("https://api.codeplug.org/irts?fail=1", { headers: { Accept: "application/json" } }));
-  for (const url of ["https://api.codeplug.org/cities?q=London", "https://api.codeplug.org/lookup/M0ABC", "https://other.example/repeaterbook"]) {
+  await fetch("https://api.webchirp.org/repeaterbook?q=London&lat=51.5074", { headers: { Accept: "application/json" } });
+  await fetch(new Request("https://api.webchirp.org/irts?fail=1", { headers: { Accept: "application/json" } }));
+  for (const url of ["https://api.webchirp.org/cities?q=London", "https://api.webchirp.org/lookup/M0ABC", "https://other.example/repeaterbook"]) {
     await fetch(url);
     assert.equal(requests.at(-1).headers.has("sentry-trace"), false);
     assert.equal(requests.at(-1).headers.has("baggage"), false);
@@ -35,9 +35,9 @@ try {
   Sentry.startSpan({ name: "private user action", op: "ui.action" }, () => {});
   Sentry.startSpan({ name: "private unnamed operation" }, () => {});
   await Sentry.startSpan({ name: "parent?q=secret", attributes: {
-    "sentry.op": "http.client", "url.full": "https://api.codeplug.org/przemienniki?q=secret",
+    "sentry.op": "http.client", "url.full": "https://api.webchirp.org/przemienniki?q=secret",
   } }, async () => {
-    await fetch("https://api.codeplug.org/przemienniki/meta");
+    await fetch("https://api.webchirp.org/przemienniki/meta");
     Sentry.startSpan({ name: "private child operation" }, () => {});
   });
   await client.flush();

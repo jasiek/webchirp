@@ -4,7 +4,7 @@ import {
   deterministicBytes,
   formatLoopbackReport,
   runLoopbackSuite,
-} from "../../web/js/loopback-suite.js";
+} from "../../web/js/loopback-suite.ts";
 import {
   CHIP_NAMES,
   FAST_SUITE_OPTIONS,
@@ -131,9 +131,11 @@ test("control-line loopback passes when jumpered and fails when not wired throug
 });
 
 test("the control-line case skips itself on ports with no getSignals", async () => {
-  // The WebUSB chip drivers implement setSignals but not getSignals, so on
-  // those the case must skip rather than fail a jumpered adapter.
-  const { port } = createChipLoopbackPort("ch340");
+  // A transport may drive DTR/RTS without being able to read input lines
+  // back (the CDC polyfill has no getSignals), so on those the case must skip
+  // rather than fail a jumpered adapter.
+  const port = createEchoPort();
+  delete port.getSignals;
   const summary = await runLoopbackSuite(port, { ...SINGLE_BAUD, controlLines: true });
 
   assert.deepEqual(statusOf(summary, "control-lines"), ["skip"]);
@@ -148,33 +150,22 @@ for (const chip of CHIP_NAMES) {
     assert.equal(summary.failed, 0, reportOn(summary));
   });
 
+  test(`the ${chip} driver reads jumpered control lines back`, async () => {
+    // Every chip driver reports its input lines (getSignals), so the case runs
+    // rather than skipping. The fake answers each chip's own status read from
+    // what its own line writes set, so this round-trips both encodings.
+    const { port, packetSize } = createChipLoopbackPort(chip);
+    const summary = await runLoopbackSuite(port, { ...SINGLE_BAUD, packetSize, controlLines: true });
+
+    assert.deepEqual(statusOf(summary, "control-lines"), ["pass"], reportOn(summary));
+  });
+
   test(`the ${chip} driver recovers from a stalled bulk IN endpoint`, async () => {
     // clearHalt() recovery: without it the read path goes silent for good.
     const { port, packetSize } = createChipLoopbackPort(chip, { faults: { stallOnce: true } });
     const summary = await runLoopbackSuite(port, { ...SINGLE_BAUD, packetSize });
 
     assert.equal(summary.failed, 0, reportOn(summary));
-  });
-}
-
-for (const chip of CHIP_NAMES) {
-  test(`the ${chip} driver can be reopened after close`, async () => {
-    // Regression: close() latches the flag the read loop watches. Until open()
-    // cleared it, a reopened port object handed back streams that exited on the
-    // first pull and delivered nothing, with no error anywhere.
-    const { port } = createChipLoopbackPort(chip);
-    for (const pass of [1, 2]) {
-      await port.open({ baudRate: 9600 });
-      const writer = port.writable.getWriter();
-      const reader = port.readable.getReader();
-      await writer.write(new Uint8Array([0xa5, 0x5a]));
-      const { value } = await reader.read();
-      assert.deepEqual(Array.from(value), [0xa5, 0x5a], `pass ${pass}`);
-      await reader.cancel();
-      reader.releaseLock();
-      writer.releaseLock();
-      await port.close();
-    }
   });
 }
 

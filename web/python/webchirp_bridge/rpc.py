@@ -1,13 +1,13 @@
 """The RPC contract between the JS runtime client and the Python runtime.
 
-``web/js/rpc-dispatch.mjs`` calls exactly one Python callable, ``rpc_dispatch``,
+``web/js/rpc-dispatch.ts`` calls exactly one Python callable, ``rpc_dispatch``,
 with a method name, one JSON object of named parameters and an optional JS
 callback. ``RPC_METHODS`` is the whole surface that call can reach: a name per
 runtime function, imported from the module that owns it. Nothing else in the
 Pyodide globals is callable from JS, so a runtime function is reachable from
 the browser if and only if it is listed here -- which is what makes the
 listing greppable and lets ``tests/channels/rpc-contract.mjs`` prove that the
-JS table (``RPC_METHODS`` in ``web/js/rpc-dispatch.mjs``) names the same
+JS table (``RPC_METHODS`` in ``web/js/rpc-dispatch.ts``) names the same
 methods with the same parameters.
 
 Keys are the functions' own names so that a search for ``parse_csv`` finds the
@@ -20,8 +20,8 @@ reply is always an envelope, ``{"ok": true, "result": ...}`` or ``{"ok": false,
 fields -- the class, its bases, its module, its message, its traceback and the
 JS error underneath a ``JsException`` -- rather than as one Pyodide
 ``PythonError`` whose message is the whole traceback text. The JS half
-(``web/js/rpc-dispatch.mjs``) turns a failed envelope into a
-``RuntimeCallError`` (``web/js/runtime-errors.mjs``), which is what every
+(``web/js/rpc-dispatch.ts``) turns a failed envelope into a
+``RuntimeCallError`` (``web/js/runtime-errors.ts``), which is what every
 classifier in the UI tests by type.
 """
 
@@ -49,12 +49,16 @@ from webchirp_bridge.images import (
     read_image_metadata_base64,
 )
 from webchirp_bridge.radio_settings import get_radio_settings, validate_radio_settings
-from webchirp_bridge.row_validation import validate_rows_for_upload
+from webchirp_bridge.row_validation import (
+    normalize_and_validate_rows,
+    validate_rows_for_upload,
+)
 from webchirp_bridge.serial_pipe import (
     webserial_connect,
     webserial_disconnect,
     webserial_txrx_hex,
 )
+from webchirp_bridge.runtime_errors import RuntimeUnsupportedError
 from webchirp_bridge.session import close_session, open_session
 
 if TYPE_CHECKING:
@@ -91,6 +95,7 @@ RPC_METHODS: dict[str, Callable[..., Any]] = {
     "normalize_rows": normalize_rows,
     # web/python/webchirp_bridge/row_validation.py
     "validate_rows_for_upload": validate_rows_for_upload,
+    "normalize_and_validate_rows": normalize_and_validate_rows,
     # web/python/webchirp_bridge/channel_extra.py
     "get_channel_extra": get_channel_extra,
     # web/python/webchirp_bridge/radio_settings.py
@@ -138,6 +143,19 @@ def _exception_chain(exc: BaseException) -> list[BaseException]:
     return chain
 
 
+def _error_details(exc: BaseException) -> dict[str, Any] | None:
+    """The data a runtime error carries for the browser beyond its message.
+
+    Only the runtime's own errors carry any (``RuntimeUnsupportedError.details``,
+    which ``SettingsRefusedError`` fills with the refused settings). A CHIRP or
+    Python exception that happens to have a ``details`` attribute of its own is
+    not read, because nothing promises it is JSON.
+    """
+    if isinstance(exc, RuntimeUnsupportedError):
+        return exc.details
+    return None
+
+
 def _js_cause(exc: BaseException) -> dict[str, str] | None:
     """Name the JS error behind ``exc``, if a rejected JS call raised it.
 
@@ -159,20 +177,66 @@ def _js_cause(exc: BaseException) -> dict[str, str] | None:
     return None
 
 
-def _python_causes(exc: BaseException) -> list[dict[str, str]]:
+def _python_causes(exc: BaseException) -> list[dict[str, str | bool]]:
     """Name each exception ``exc`` was raised from or while handling.
 
     A driver often catches a specific failure and re-raises a generic one --
     ``iradio_uv_5118plus`` turns "Block failed checksum!" into "Failed to read
     block" -- so the outer message alone can hide what went wrong. JS
     classifies a failure by what it said (``classifyErrorKind``,
-    ``web/js/ui/analytics.js``), and these messages are part of what it said;
+    ``web/js/ui/analytics.ts``), and these messages are part of what it said;
     the traceback's frames, which are not, stay out.
+
+    ``module`` and ``explicit`` are there for reporting: ``isIgnoredError``
+    (``web/js/sentry.ts``) judges a wrapper by the CHIRP class it was raised
+    from, and a CHIRP class is named by class and defining module together.
+    ``explicit`` says the entry is the one above it's ``__cause__`` -- a
+    ``raise ... from`` that translates one failure into another -- rather than
+    a ``__context__`` Python recorded because the one above was raised while
+    handling it. Only the first kind says the two are the same circumstance:
+    ``ga510.detect_from_serial`` reads the port inside its ``RadioNoResponse``
+    handler, and a serial failure there is a defect of its own.
     """
+    chain = _exception_chain(exc)
     return [
-        {"type": type(current).__name__, "message": str(current)}
-        for current in _exception_chain(exc)[1:]
+        {
+            "type": type(current).__name__,
+            "module": type(current).__module__,
+            "message": str(current),
+            "explicit": above.__cause__ is current,
+        }
+        for above, current in zip(chain, chain[1:])
     ]
+
+
+def _raise_origin(exc: BaseException) -> dict[str, str]:
+    """Name the module and function whose frame raised ``exc``.
+
+    The innermost frame of ``exc``'s own traceback: for a driver failure, the
+    driver function that raised it (``chirp.drivers.uvk5`` /
+    ``_send_command``), for one of the runtime's own refusals, the bridge
+    function that refused. Sentry groups an event by its JS stack, and every
+    runtime failure is thrown from the same line of ``unwrapRpcEnvelope``
+    (``web/js/rpc-dispatch.ts``), so without this every ``RadioError`` from
+    every driver lands in one issue. Sent as data rather than left for JS to
+    parse out of the traceback text. The module comes from the frame's
+    globals, so it reads the same wherever the runtime is mounted; the line
+    number is left out because it moves with every CHIRP pin, and a group
+    should not.
+
+    Frames without a module are skipped. Pyodide can splice the JS stack of a
+    rejected promise into the traceback as frames of its own, named after
+    the script URL and with empty globals. Such a frame is never where Python
+    raised, and taking it split one failure into two issues by whichever JS
+    function was innermost: WEBCHIRP-FRONTEND-1X got the Sentry SDK's
+    wrapper ``r`` and -1Y got ``jsbridge._await_js``, for the same
+    "Port is not connected." on the same upload.
+    """
+    for frame, _lineno in reversed(list(traceback.walk_tb(exc.__traceback__))):
+        module = frame.f_globals.get("__name__")
+        if module:
+            return {"module": str(module), "function": frame.f_code.co_name}
+    return {"module": "", "function": ""}
 
 
 def rpc_error_envelope(exc: Exception) -> dict[str, Any]:
@@ -187,8 +251,10 @@ def rpc_error_envelope(exc: Exception) -> dict[str, Any]:
     base it tests for, ``message`` is ``str(exc)`` alone -- the sentence a user
     can be shown -- and ``traceback`` is the full formatted text the debug panel
     prints. ``causes`` names the exceptions it was chained from, nearest first
-    (``_python_causes``), and ``js`` is the JS error under a ``JsException``
-    (``_js_cause``), or ``None``.
+    (``_python_causes``), ``origin`` the module and function that raised it
+    (``_raise_origin``), ``js`` is the JS error under a ``JsException``
+    (``_js_cause``), or ``None``, and ``details`` is the data a runtime error
+    carries for the browser to act on (``_error_details``), or ``None``.
     """
     cls = type(exc)
     return {
@@ -198,7 +264,9 @@ def rpc_error_envelope(exc: Exception) -> dict[str, Any]:
         "message": str(exc),
         "traceback": "".join(traceback.format_exception(exc)),
         "causes": _python_causes(exc),
+        "origin": _raise_origin(exc),
         "js": _js_cause(exc),
+        "details": _error_details(exc),
     }
 
 

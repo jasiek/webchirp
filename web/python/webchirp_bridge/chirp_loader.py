@@ -1,8 +1,8 @@
 """Loading CHIRP drivers and enumerating what they register.
 
 The whole pinned CHIRP package is on the Pyodide filesystem before this
-package loads: ``seedPyodideRuntime()`` (``web/js/python-sources.mjs``)
-unpacks the archive built by ``scripts/build-chirp-bundle.mjs`` under
+package loads: ``seedPyodideRuntime()`` (``web/js/python-sources.ts``)
+unpacks the archive built by ``scripts/build-chirp-bundle.ts`` under
 ``/webchirp_runtime``, so every ``chirp.*`` module -- the ~190 drivers
 included -- imports through Python's ordinary path finder, with no network
 and no interpreter suspension. The helpers here import drivers on demand or
@@ -115,7 +115,7 @@ async def list_registered_radios(module_short_names: Iterable[Any]) -> list[dict
     A coroutine for the same reason ``import_all_driver_modules`` is. When the
     static catalog is missing or was built for another CHIRP pin, the browser
     falls back to this sweep (``loadRadioCatalogFromSources()`` in
-    web/js/runtime-rpc.js), which imports the same ~190 modules with no
+    web/js/runtime-rpc.ts), which imports the same ~190 modules with no
     progress callback; a synchronous loop would hold the main thread for the
     whole of it. The imports go through ``_import_driver_modules`` so the
     event loop runs between them, and only the enumeration that follows is
@@ -198,6 +198,27 @@ def _registered_radios(loaded_modules: set[str]) -> list[dict[str, Any]]:
             entry["variant"] = variant
         if len(aliases) > 1:
             entry["aliases"] = aliases
+
+        # @directory.model_compat populates directory.MODEL_COMPAT only once
+        # each driver imports. Record previous vendor/model identities on the
+        # catalog entry so pre-import metadata matching can resolve renamed
+        # drivers directly without an all-drivers sweep.
+        target_identity = (str(vendor), str(model), variant)
+        compat = []
+        for old_ident, new_ident in directory.MODEL_COMPAT.items():
+            if tuple(str(part or "") for part in new_ident) != target_identity:
+                continue
+            compat_entry: dict[str, Any] = {
+                "vendor": str(old_ident[0]),
+                "model": str(old_ident[1]),
+            }
+            if len(old_ident) >= 3:
+                compat_entry["variant"] = str(old_ident[2])
+            if compat_entry not in compat:
+                compat.append(compat_entry)
+        if compat:
+            compat.sort(key=lambda c: (c["vendor"], c["model"], c.get("variant", "")))
+            entry["compat"] = compat
         radios.append(entry)
 
     radios.sort(key=lambda r: (r["vendor"], r["model"], r["className"]))
