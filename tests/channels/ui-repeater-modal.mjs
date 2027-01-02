@@ -2677,6 +2677,58 @@ test("switching away from RepeaterBook removes its Turnstile widget", async () =
   assert.deepEqual(fake.removed, ["widget-1"]);
 });
 
+test("closing the RepeaterBook modal removes its Turnstile widget", async () => {
+  // A check left mounted in the hidden form keeps renewing its challenge with
+  // challenges.cloudflare.com for as long as the tab stays open.
+  const { dom } = buildHarness({ turnstileSiteKey: "0x4AAAAAAATestSiteKey" });
+  const fake = installFakeTurnstile();
+  installFetch([
+    { match: "/meta", body: META_JSON },
+  ]);
+  await dispatch(dom.channelImportRepeaterbookEl, "click");
+  await flush();
+  await dispatch(dom.repeaterQueryCancelEl, "click");
+  await flush();
+  assert.deepEqual(fake.removed, ["widget-1"], "Cancel removes it");
+
+  // Reopening renders a check of its own, and the backdrop closes it the same
+  // way. The rebuild finds the first one already gone and removes nothing twice.
+  await dispatch(dom.channelImportRepeaterbookEl, "click");
+  await flush();
+  assert.equal(fake.rendered.length, 2);
+  await dispatch(dom.repeaterQueryModalEl, "click");
+  await flush();
+  assert.deepEqual(fake.removed, ["widget-1", "widget-1"], "the backdrop removes it");
+});
+
+test("a map redraw still pending when the modal closes never runs", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { dom } = buildHarness();
+  installFetch([{ match: "/meta", body: META_JSON }]);
+  await dispatch(dom.channelImportPrzemiennikiEl, "click");
+  await setPreviewPosition(dom);
+  await dispatch(dom.repeaterQueryCancelEl, "click");
+  // Past the field's redraw debounce: a closed form fetches no tiles.
+  t.mock.timers.tick(1000);
+  await flush();
+  assert.equal(previewTiles(dom).length, 0);
+});
+
+test("a map redraw still pending when the directory changes never runs on the old form", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { dom } = buildHarness();
+  installFetch([{ match: "/meta", body: META_JSON }]);
+  await dispatch(dom.channelImportPrzemiennikiEl, "click");
+  await setPreviewPosition(dom);
+  const replaced = previewCanvas(dom);
+  await dispatch(dom.channelImportRsgbEl, "click");
+  t.mock.timers.tick(1000);
+  await flush();
+  assert.equal(replaced.isConnected, false, "the first form's map left the page");
+  assert.equal(Array.from(replaced.children).filter((child) => child.className === "repeater-map-tile").length, 0);
+  assert.ok(previewTiles(dom).length > 0, "the new form draws its own map");
+});
+
 // A turnstile global the test answers by hand: nothing is issued until the test
 // says so, and every other report the widget can make is one call away. reset()
 // does nothing, so a spent token leaves the widget checking until the next
