@@ -309,6 +309,19 @@ declare global {
   interface Window {
     gtag?: (...args: unknown[]) => void;
     dataLayer?: unknown[];
+    // gtag.js's per-property off switch, window["ga-disable-<measurement id>"]:
+    // true stops the loaded tag sending anything for that property.
+    [gaDisable: `ga-disable-${string}`]: boolean | undefined;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Cloudflare Turnstile -- injected by web/js/turnstile.ts when the
+  // RepeaterBook query form opens on a deployment with a site key;
+  // https://developers.cloudflare.com/turnstile/get-started/client-side-rendering/
+  // ---------------------------------------------------------------------------
+
+  interface Window {
+    turnstile?: import("../turnstile.ts").TurnstileApi;
   }
 
   // ---------------------------------------------------------------------------

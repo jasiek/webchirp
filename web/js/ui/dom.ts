@@ -69,6 +69,9 @@ export const REQUIRED_ELEMENTS = {
   exportMenuEl: "#export-menu",
   exportCsvEl: "#export-csv",
   exportBinaryEl: "#export-binary",
+  // The phone toolbar's fold: the toggle and the group it shows.
+  toolbarMoreToggleEl: "#toolbar-more-toggle",
+  toolbarMoreEl: "#toolbar-more",
   channelInsertEl: "#channel-insert",
   channelRemoveEl: "#channel-remove",
   channelMoveUpEl: "#channel-move-up",
@@ -78,8 +81,11 @@ export const REQUIRED_ELEMENTS = {
   channelPasteEl: "#channel-paste",
   // Opens the bulk editor; disabled until the grid has a selection.
   channelBulkEditEl: "#channel-bulk-edit",
+  // Lists the radio's unused memories as blank rows; disabled without a radio.
+  channelShowEmptyEl: "#channel-show-empty",
   channelAddGmrsEl: "#channel-add-gmrs",
   channelAddFrsEl: "#channel-add-frs",
+  channelAddMursEl: "#channel-add-murs",
   channelAddPmr446El: "#channel-add-pmr446",
   channelImportPrzemiennikiEl: "#channel-import-przemienniki",
   channelImportRepeaterbookEl: "#channel-import-repeaterbook",
@@ -106,6 +112,7 @@ export const REQUIRED_ELEMENTS = {
   repeaterQueryFormEl: "#repeater-query-form",
   repeaterQueryTitleEl: "#repeater-query-title",
   repeaterQueryGridEl: "#repeater-query-grid",
+  repeaterQueryAttributionEl: "#repeater-query-attribution",
   repeaterQueryCancelEl: "#repeater-query-cancel",
   repeaterQuerySubmitEl: "#repeater-query-submit",
   channelImportRsgbEl: "#channel-import-rsgb",
@@ -169,6 +176,7 @@ export type UiElementTypes = {
   exportMenuToggleEl: HTMLButtonElement;
   exportCsvEl: HTMLButtonElement;
   exportBinaryEl: HTMLButtonElement;
+  toolbarMoreToggleEl: HTMLButtonElement;
   channelInsertEl: HTMLButtonElement;
   channelRemoveEl: HTMLButtonElement;
   channelMoveUpEl: HTMLButtonElement;
@@ -177,8 +185,10 @@ export type UiElementTypes = {
   channelCutEl: HTMLButtonElement;
   channelPasteEl: HTMLButtonElement;
   channelBulkEditEl: HTMLButtonElement;
+  channelShowEmptyEl: HTMLButtonElement;
   channelAddGmrsEl: HTMLButtonElement;
   channelAddFrsEl: HTMLButtonElement;
+  channelAddMursEl: HTMLButtonElement;
   channelAddPmr446El: HTMLButtonElement;
   channelImportPrzemiennikiEl: HTMLButtonElement;
   channelImportRepeaterbookEl: HTMLButtonElement;
@@ -190,6 +200,7 @@ export type UiElementTypes = {
   channelBulkEditCancelEl: HTMLButtonElement;
   channelBulkEditApplyEl: HTMLButtonElement;
   repeaterQueryFormEl: HTMLFormElement;
+  repeaterQueryAttributionEl: HTMLAnchorElement;
   repeaterQueryCancelEl: HTMLButtonElement;
   repeaterQuerySubmitEl: HTMLButtonElement;
   channelImportRsgbEl: HTMLButtonElement;

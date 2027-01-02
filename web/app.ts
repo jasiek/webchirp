@@ -35,7 +35,8 @@ serialBridge.onPortLost = ({ deviceName, reason } = {}) => ui.onSerialPortLost(d
 const serialCapability = serialBridge.getCapability();
 ui.setSerialController({
   capability: serialCapability,
-  setPreferredTransport: (transport) => serialBridge.setPreferredTransport(transport),
+  choosePort: (transport) => serialBridge.choosePort(transport),
+  describeChosenPort: () => serialBridge.describeChosenPort(),
 });
 // Pyodide's run_sync — how CHIRP's blocking clone loops wait on the serial
 // bridge — needs WebAssembly JSPI (stack switching). Nothing else does: the
@@ -43,8 +44,12 @@ ui.setSerialController({
 // (Firefox before 152, Safari, Chrome before 137) still boots, edits files and
 // exports images; only the download/upload path is refused, at the point the
 // user starts it, with an explanation instead of a bare traceback.
-const jspiSupported =
-  typeof WebAssembly.Suspending === "function" && typeof WebAssembly.promising === "function";
+//
+// WebAssembly itself is checked first because it can be missing outright:
+// Safari's Lockdown Mode removes the global, and reading a property off it
+// threw here, before the UI had initialised (WEBCHIRP-FRONTEND-1S).
+const jspiSupported = typeof WebAssembly !== "undefined"
+  && typeof WebAssembly.Suspending === "function" && typeof WebAssembly.promising === "function";
 ui.init(serialCapability.supported, jspiSupported);
 if (serialCapability.webusb && !serialCapability.native) {
   ui.logSerial(
@@ -61,7 +66,8 @@ if (serialCapability.webusb && !serialCapability.native) {
   );
 }
 if (serialCapability.webbluetooth) {
-  ui.logSerial("Use WebBluetooth for a BT-1AD BLE programming dongle used with Ola Radio.");
+  ui.logSerial("Use WebBluetooth for a radio with built-in Bluetooth programming "
+    + "(turn on its wireless programming option first) or a BT-1AD BLE programming dongle used with Ola Radio.");
 }
 // Keep this version cached so the next visit loads without a network.
 void registerOfflineSupport({

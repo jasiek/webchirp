@@ -134,19 +134,6 @@ json.dumps({"imageBase64": base64.b64encode(_img).decode("ascii")})
     assert.equal(metadata.model, TEST_RADIO.model);
   });
 
-  await t.test("applies CHIRP model-compat renames to metadata", async () => {
-    const metadata = await harness.runPythonJson(
-      `
-_meta_blob = base64.b64encode(json.dumps({"rclass": "RT5RRadio", "vendor": "Retevis", "model": "RT-5R"}).encode())
-_img = b"\\x00" * 32 + chirp_common.CloneModeRadio.MAGIC + _meta_blob
-json.dumps(read_image_metadata_base64(base64.b64encode(_img).decode("ascii")))
-      `,
-    );
-    assert.equal(metadata.hasMetadata, true);
-    assert.equal(metadata.vendor, "Retevis");
-    assert.equal(metadata.model, "RT5R");
-  });
-
   await t.test("reports images without a metadata trailer", async () => {
     const metadata = await harness.runPythonJson(
       `json.dumps(read_image_metadata_base64(base64.b64encode(b"\\x00" * 64).decode("ascii")))`,
@@ -205,6 +192,22 @@ json.dumps(read_image_metadata_base64(base64.b64encode(_img).decode("ascii")))
     const loaded = await harness.loadCodeplugBinary(exported.image);
     assert.equal(loaded.module, TEST_RADIO.module);
     assert.equal(loaded.className, TEST_RADIO.className);
+  });
+
+  await t.test("applies CHIRP model-compat renames to metadata once the driver is imported", async () => {
+    // @directory.model_compat populates directory.MODEL_COMPAT on driver import
+    // (uv5r was imported above) with 3-tuples (vendor, model, variant).
+    const metadata = await harness.runPythonJson(
+      `
+_meta_blob = base64.b64encode(json.dumps({"rclass": "RT5RRadio", "vendor": "Retevis", "model": "RT-5R"}).encode())
+_img = b"\\x00" * 32 + chirp_common.CloneModeRadio.MAGIC + _meta_blob
+json.dumps(read_image_metadata_base64(base64.b64encode(_img).decode("ascii")))
+      `,
+    );
+    assert.equal(metadata.hasMetadata, true);
+    assert.equal(metadata.vendor, "Retevis");
+    assert.equal(metadata.model, "RT5R");
+    assert.equal(metadata.variant, "");
   });
 });
 
@@ -336,6 +339,56 @@ test("aliases are matched, as CHIRP matches them", () => {
     variant: "",
   });
   assert.equal(match?.className, "RT21Radio");
+});
+
+test("compat entries match renamed drivers before any driver is imported", () => {
+  const catalog = [
+    {
+      module: "ftm150",
+      className: "FTM150Radio",
+      vendor: "Yaesu",
+      model: "FTM-150",
+      compat: [{ vendor: "Yaesu", model: "FTM-150E" }],
+    },
+    {
+      module: "example",
+      className: "ExampleRadio",
+      vendor: "Acme",
+      model: "New",
+      variant: "v2",
+      compat: [{ vendor: "Acme", model: "Old", variant: "v1" }],
+    },
+  ];
+  assert.equal(
+    findCatalogRadioForImageMetadata(catalog, {
+      hasMetadata: true,
+      rclass: "FTM150Radio",
+      vendor: "Yaesu",
+      model: "FTM-150E",
+      variant: "",
+    })?.module,
+    "ftm150",
+  );
+  assert.equal(
+    findCatalogRadioForImageMetadata(catalog, {
+      hasMetadata: true,
+      rclass: "OldRadio",
+      vendor: "Acme",
+      model: "Old",
+      variant: "v1",
+    })?.module,
+    "example",
+  );
+  assert.equal(
+    findCatalogRadioForImageMetadata(catalog, {
+      hasMetadata: true,
+      rclass: "OldRadio",
+      vendor: "Acme",
+      model: "Old",
+      variant: "other",
+    }),
+    null,
+  );
 });
 
 test("several drivers claiming one identity resolve to nothing", () => {

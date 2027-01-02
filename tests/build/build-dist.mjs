@@ -12,17 +12,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { execFile } from "node:child_process";
 import { existsSync, readdirSync } from "node:fs";
-import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
+import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
 
-import { repoRoot, webDir } from "../support/repo-paths.mjs";
+import { CHIRP_BUNDLE_FILES, REQUIRED_FILES, runBuild, writeTree } from "../support/dist-build.mjs";
+import { webDir } from "../support/repo-paths.mjs";
 import { withTempDir } from "../support/temp-dir.mjs";
 import {
-  CHIRP_BUNDLE_DIR,
-  chirpBundleFileNames,
-  DEFAULT_CHIRP_REVISION,
   EXTRA_DRIVER_RELATIVE_FILES,
   RUNTIME_PYTHON_FILES,
 } from "../../web/js/python-sources.ts";
@@ -30,49 +27,15 @@ import { RUNTIME_PYTHON_URLS } from "../../web/js/runtime-python-urls.ts";
 import { SENTRY_SDK_MODULES } from "../../web/js/cdn-urls.ts";
 import { SENTRY_HOSTS } from "../../web/js/sentry.ts";
 
-const SCRIPT = path.join(repoRoot, "scripts", "build-dist.ts");
 // esbuild's names (name.<8 base32>.js, .css, and .js.map beside each) and the
 // Python files' (name.<10 hex>.py), the two shapes build-dist.mjs emits.
 const HASHED_NAME_RE = /\.([A-Z2-7]{8}|[0-9a-f]{10})\.[a-z]+(?:\.map)?$/;
 const PYTHON_NAME_RE = /\.([0-9a-f]{10})\.py$/;
 
-// The CHIRP archive and manifest for the pinned revision, as dist-relative
-// paths. build-dist.mjs requires them and lists them in the asset manifest.
-const CHIRP_BUNDLE_FILES = Object.values(chirpBundleFileNames(DEFAULT_CHIRP_REVISION))
-  .map((name) => `${CHIRP_BUNDLE_DIR}/${name}`);
-
-// The files build-dist.mjs refuses to build without -- the install assets, the
-// CHIRP archive, the service worker and what it caches for offline use --
-// whose contents are never read, only their presence (and the offline files'
-// digests).
-const REQUIRED_FILES = {
-  "sw.ts": "self.addEventListener(\"fetch\", () => {});\n",
-  "radio-catalog.json": "{}\n",
-  "radio-catalog-quansheng-unofficial.json": "{}\n",
-  "version.json": "{}\n",
-  "favicon.ico": "",
-  "manifest.webmanifest": "{}\n",
-  "images/icon-192.png": "",
-  "images/icon-512.png": "",
-  "images/icon-maskable-512.png": "",
-  "images/apple-touch-icon.png": "",
-  "images/screenshot-narrow.png": "",
-  "images/screenshot-wide.png": "",
-  ...Object.fromEntries(CHIRP_BUNDLE_FILES.map((rel) => [rel, "not a real archive\n"])),
-};
-
 // The digest build-dist.mjs names Python files with, so a name can be checked
 // against the bytes served under it.
 function digest(buffer) {
   return createHash("sha256").update(buffer).digest("hex").slice(0, 10);
-}
-
-async function writeTree(root, files) {
-  for (const [rel, content] of Object.entries(files)) {
-    const target = path.join(root, rel);
-    await mkdir(path.dirname(target), { recursive: true });
-    await writeFile(target, content, "utf8");
-  }
 }
 
 async function walk(dir, base = dir) {
@@ -88,27 +51,13 @@ async function walk(dir, base = dir) {
   return out;
 }
 
-// Run the real build against a throwaway repo, surfacing its output on failure
-// — a build that dies silently would otherwise look like an empty dist/.
-function runBuild(cwd) {
-  return new Promise((resolve, reject) => {
-    execFile(process.execPath, [SCRIPT], { cwd }, (err, stdout, stderr) => {
-      if (err) {
-        reject(new Error(`build-dist failed: ${stderr || stdout}`));
-        return;
-      }
-      resolve(stdout);
-    });
-  });
-}
-
 // Build `files` into a temp repo and return every emitted path with its bytes.
 // asset-manifest.json is excluded: it carries a timestamp, so it differs between
 // any two builds by design and is not a content-hashed asset.
-async function build(files) {
+async function build(files, env = {}) {
   return withTempDir("build-dist-", async (dir) => {
     await writeTree(path.join(dir, "web"), { ...REQUIRED_FILES, ...files });
-    await runBuild(dir);
+    await runBuild(dir, env);
     const dist = path.join(dir, "dist");
     const emitted = new Map();
     for (const rel of await walk(dist)) {
@@ -381,6 +330,68 @@ test("the service worker ships unhashed at the root as a classic script", async 
   assert.match(sw, /addEventListener\("fetch"/);
 });
 
+// The rules Cloudflare Pages applies, parsed back from _headers.
+function headerRules(emitted) {
+  const rules = new Map();
+  let pattern = null;
+  for (const line of text(emitted, "_headers").split("\n").filter(Boolean)) {
+    if (line.startsWith(" ")) {
+      rules.get(pattern).push(line.trim());
+    } else {
+      pattern = line;
+      rules.set(pattern, []);
+    }
+  }
+  return rules;
+}
+
+function matchesHeaderPattern(pattern, rel) {
+  const re = pattern.split("*").map((part) => part.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join(".*");
+  return new RegExp(`^${re}$`).test(`/${rel}`);
+}
+
+test("_headers marks every hashed output immutable and nothing else", async () => {
+  const emitted = await build(appTree("export const leaf = 1;\n"));
+  const rules = headerRules(emitted);
+  for (const headers of rules.values()) {
+    assert.deepEqual(headers, ["Cache-Control: public, max-age=31536000, immutable"]);
+  }
+  for (const rel of emitted.keys()) {
+    const matching = [...rules.keys()].filter((pattern) => matchesHeaderPattern(pattern, rel));
+    const immutable = HASHED_NAME_RE.test(path.basename(rel)) || CHIRP_BUNDLE_FILES.includes(rel);
+    assert.equal(matching.length, immutable ? 1 : 0, `${rel} matches ${matching.join(", ") || "no rule"}`);
+  }
+});
+
+test("an unhashed file where _headers promises immutability fails the build", async () => {
+  await withTempDir("build-dist-", async (dir) => {
+    await writeTree(path.join(dir, "web"), {
+      ...REQUIRED_FILES,
+      ...appTree("export const leaf = 1;\n"),
+      "python/notes.txt": "copied verbatim under a fixed name\n",
+    });
+    await assert.rejects(runBuild(dir), /python\/notes\.txt would be served as immutable/);
+  });
+});
+
+test("type stubs beside the Python stay out of dist", async () => {
+  const emitted = await build({ ...appTree("export const leaf = 1;\n"), "python/typings/js.pyi": "x: int\n" });
+  assert.ok(![...emitted.keys()].some((rel) => rel.endsWith(".pyi")));
+});
+
+// web/chirp/ is ignored and never cleaned, so a checkout that built the
+// previous pin still holds that pair beside the current one.
+test("another pin's CHIRP bundle left in web/chirp/ is not shipped", async () => {
+  const stalePin = "0".repeat(40);
+  const emitted = await build({
+    ...appTree("export const leaf = 1;\n"),
+    [`chirp/chirp-${stalePin}.zip`]: "an earlier pin's archive\n",
+    [`chirp/chirp-${stalePin}.json`]: "{}\n",
+  });
+  const shipped = [...emitted.keys()].filter((rel) => rel.startsWith("chirp/")).sort();
+  assert.deepEqual(shipped, [...CHIRP_BUNDLE_FILES].sort());
+});
+
 test("a missing offline file fails the build", async () => {
   await withTempDir("build-dist-", async (dir) => {
     const files = { ...REQUIRED_FILES, ...appTree("export const leaf = 1;\n") };
@@ -396,6 +407,18 @@ test("a missing CHIRP archive fails the build", async () => {
     delete files[CHIRP_BUNDLE_FILES[0]];
     await writeTree(path.join(dir, "web"), files);
     await assert.rejects(runBuild(dir), new RegExp(`Missing required dist asset: ${CHIRP_BUNDLE_FILES[0]}`));
+  });
+});
+
+// The one required file under a dot-directory, so this also pins that the
+// verbatim copy walks into .well-known/ rather than skipping hidden entries:
+// every other test here builds with it present and would fail if it did not.
+test("a missing Digital Asset Links file fails the build", async () => {
+  await withTempDir("build-dist-", async (dir) => {
+    const files = { ...REQUIRED_FILES, ...appTree("export const leaf = 1;\n") };
+    delete files[".well-known/assetlinks.json"];
+    await writeTree(path.join(dir, "web"), files);
+    await assert.rejects(runBuild(dir), /Missing required dist asset: \.well-known\/assetlinks\.json/);
   });
 });
 
@@ -444,6 +467,37 @@ test("pages point at their entries' outputs and nothing else in them changes", a
   }
 });
 
+test("TURNSTILE_SITE_KEY fills the site-key meta tag and nothing else", async () => {
+  const page = "<!doctype html>\n"
+    + '<meta name="webchirp-turnstile-site-key" content="" />\n'
+    + '<meta name="description" content="" />\n'
+    + '<script type="module" src="./js/app.js"></script>\n';
+  const files = { ...appTree("export const leaf = 1;\n"), "index.html": page };
+  const keyed = text(await build(files, { TURNSTILE_SITE_KEY: "0x4AAAAAAATestSiteKey" }), "index.html");
+  assert.ok(keyed.includes('<meta name="webchirp-turnstile-site-key" content="0x4AAAAAAATestSiteKey" />'), keyed);
+  assert.ok(keyed.includes('<meta name="description" content="" />'), "another meta tag is not touched");
+  const unkeyed = text(await build(files), "index.html");
+  assert.ok(unkeyed.includes('<meta name="webchirp-turnstile-site-key" content="" />'), "unset leaves the tag blank");
+});
+
+test("TURNSTILE_BYPASS_TOKEN never reaches dist/", async () => {
+  // Only the dev server fills this tag (scripts/dev-turnstile-bypass.ts): a
+  // build run where the variable happens to be set must still ship it blank.
+  const page = "<!doctype html>\n"
+    + '<meta name="webchirp-turnstile-bypass-token" content="" />\n'
+    + '<script type="module" src="./js/app.js"></script>\n';
+  const files = { ...appTree("export const leaf = 1;\n"), "index.html": page };
+  const built = text(await build(files, { TURNSTILE_BYPASS_TOKEN: "0123456789abcdef0123456789abcdef" }), "index.html");
+  assert.ok(built.includes('<meta name="webchirp-turnstile-bypass-token" content="" />'), built);
+});
+
+test("a TURNSTILE_SITE_KEY that is not a site key fails the build", async () => {
+  await withTempDir("build-dist-", async (dir) => {
+    await writeTree(path.join(dir, "web"), { ...REQUIRED_FILES, ...appTree("export const leaf = 1;\n") });
+    await assert.rejects(runBuild(dir, { TURNSTILE_SITE_KEY: '"><script>' }), /not a Turnstile site key/);
+  });
+});
+
 // Exercise URL resolution through the real build, including a nested decoy
 // that would silently be bundled if a site-root URL were joined as a path.
 test("nested pages resolve asset URLs from the web root and retain URL suffixes", async () => {
@@ -462,8 +516,10 @@ test("nested pages resolve asset URLs from the web root and retain URL suffixes"
   const app = hashedNameOf(emitted, "js/app");
   const styles = hashedNameOf(emitted, "styles");
   const html = text(emitted, "radios/model.html");
-  assert.ok(html.includes('../' + app + '?version=1#entry'));
-  assert.ok(html.includes('../' + styles + '?theme=light#sheet'));
+  // A root-relative ref stays root-relative, so a page the host serves at
+  // another path (404.html) still finds it.
+  assert.ok(html.includes('"/' + app + '?version=1#entry"'));
+  assert.ok(html.includes('"/' + styles + '?theme=light#sheet"'));
   assert.match(text(emitted, app), /root entry/);
   assert.doesNotMatch(text(emitted, app), /wrong nested entry/);
   assert.match(text(emitted, styles), /color: red/);

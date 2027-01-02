@@ -14,8 +14,9 @@ import {
 import { FLOWS, OUTCOMES, recordFlow } from "./metrics.ts";
 import { requireRuntimeApi } from "./state.ts";
 import type { UiContext } from "../types/ui-context.js";
-import type { UiState } from "./state.ts";
-import type { ParsedCsv } from "../runtime-rpc.ts";
+import type { RadioSessionHandle, UiState } from "./state.ts";
+import type { CatalogRadio, ParsedCsv } from "../runtime-rpc.ts";
+import type { RadioMetadata } from "./channel-values.ts";
 
 const LOADABLE_FILE_KINDS = new Map([
   [".csv", "csv"],
@@ -105,10 +106,30 @@ export function createCodeplugIo(ctx: UiContext) {
     });
   }
 
-  // Parse CSV through Python runtime and refresh table rows and status text.
-  async function parseCsvViaRuntime(csvText: string) {
+  // Parse CSV through the Python runtime for the radio selected when the parse
+  // answers. The rows are imported into that radio, so its session goes along
+  // and each channel's power comes back as one of its levels; a parse made for
+  // a radio the user has since left is made again for the current one, rather
+  // than applying another radio's labels. A failure counts only while its
+  // radio is still selected: one whose session was closed under it retries.
+  async function parseCsvForCurrentRadio(
+    csvText: string,
+  ): Promise<{ parsed: ParsedCsv; session: RadioSessionHandle | null }> {
     log.setStatus("Parsing CSV with CHIRP Python...");
-    return requireRuntimeApi(state).parseCsv({ csvText });
+    for (;;) {
+      const session = ctx.session.current();
+      try {
+        const sessionId = await ctx.session.idOf(session);
+        const parsed = await requireRuntimeApi(state).parseCsv({ csvText, sessionId });
+        if (ctx.session.isCurrent(session)) {
+          return { parsed, session };
+        }
+      } catch (error) {
+        if (ctx.session.isCurrent(session)) {
+          throw error;
+        }
+      }
+    }
   }
 
   // Apply a parsed CSV to the editor: "replace" swaps the channel list out
@@ -129,12 +150,16 @@ export function createCodeplugIo(ctx: UiContext) {
     state.currentHeaders = headersFromMeta.length ? headersFromMeta : parsedHeaders;
     const imported = parsed.rows || [];
     if (mode === "merge") {
+      // An edit of the grid like any other, so Undo takes the merge back.
+      ctx.table.recordUndoStep(`Merge ${imported.length} imported channel(s)`);
       state.currentRows = state.currentRows.concat(imported);
       state.codeplugSource = "mixed";
       // Merging is an edit: imported channels have to be given somewhere to
       // live that the loaded ones are not already using.
       ctx.table.reconcileLocations();
     } else {
+      // Another codeplug: nothing recorded about the last one applies.
+      ctx.table.resetUndoHistory();
       state.currentRows = imported;
       state.codeplugSource = csvSource;
       // Replacing is not. The file's Locations are the user's data, so they
@@ -149,10 +174,13 @@ export function createCodeplugIo(ctx: UiContext) {
     const issues = parsed.errors.length
       ? ` (${parsed.errors.length} parse warnings)`
       : "";
+    // Each adjusted channel is in Debug Output; the status only says it happened.
+    const adjusted = Number(parsed.powerAdjusted) || 0;
+    const power = adjusted ? ` Power set to this radio's closest level on ${adjusted}.` : "";
     if (mode === "merge") {
-      log.setStatus(`Merged ${imported.length} imported channel(s); ${state.currentRows.length} total${issues}.`);
+      log.setStatus(`Merged ${imported.length} imported channel(s); ${state.currentRows.length} total${issues}.${power}`);
     } else {
-      log.setStatus(`Loaded ${state.currentRows.length} channel(s)${issues}.`);
+      log.setStatus(`Loaded ${state.currentRows.length} channel(s)${issues}.${power}`);
     }
   }
 
@@ -162,6 +190,9 @@ export function createCodeplugIo(ctx: UiContext) {
   // CSV driver reporting its own RadioFeatures -- CHIRP has no "no radio"
   // state either, and an editor with nothing loaded is a CSVRadio there. A
   // radio selection replaces the whole thing with that driver's schema.
+  // The grid is already empty when the page starts, so this sets the schema
+  // and leaves the channels alone: Load works before startup ends, and a file
+  // loaded meanwhile is the user's, not something startup may clear.
   async function loadEmptySchema() {
     const defaults = await requireRuntimeApi(state).getDefaultSchema();
     // Only when nothing has claimed the schema yet: a radio restored from the
@@ -173,16 +204,14 @@ export function createCodeplugIo(ctx: UiContext) {
     state.currentHeaders = state.radioMetadata.headers?.length
       ? state.radioMetadata.headers
       : (defaults.headers || []);
-    state.currentRows = [];
-    ctx.table.clearInvalidHighlights();
-    ctx.table.resetRowSelection();
     ctx.table.render();
   }
 
   // Load a CSV file into the editor, asking first when doing so would discard
   // channels the user already has. Shared by the Load button and drops.
   async function importCsvFile(file: File, source = "button"): Promise<void> {
-    const parsed = await parseCsvViaRuntime(await file.text());
+    const csvText = await file.text();
+    let { parsed, session } = await parseCsvForCurrentRadio(csvText);
     let mode: "replace" | "merge" = "replace";
     if (ctx.table.hasRealChannels()) {
       const choice = await askImportChoice(
@@ -196,6 +225,11 @@ export function createCodeplugIo(ctx: UiContext) {
         return;
       }
       mode = choice;
+      // The prompt waits on the user, who may have picked another radio
+      // meanwhile; the answer still holds, the parsed power levels do not.
+      if (!ctx.session.isCurrent(session)) {
+        ({ parsed, session } = await parseCsvForCurrentRadio(csvText));
+      }
     }
     applyParsedCsv(parsed, mode);
     trackCodeplugImport("csv", source, mode);
@@ -220,8 +254,16 @@ export function createCodeplugIo(ctx: UiContext) {
   // Ask Python runtime to normalize current rows and export as CSV file.
   async function exportCsv() {
     log.setStatus("Normalizing rows with CHIRP Python...");
+    // A cell still pending holds the text as typed, which the runtime has not
+    // stored yet and may refuse: export the grid as it stands once every cell
+    // has its answer, as the upload preflight does.
+    await ctx.table.rowChecksSettled();
+    // A copy of that grid: the runtime reads the rows only when the call
+    // reaches the head of its queue, and a cell committed before then is
+    // written into its row as typed.
+    const rows = structuredClone(state.currentRows);
     const csvText = await requireRuntimeApi(state).normalizeRows({
-      rows: state.currentRows,
+      rows,
       // Empty when no radio is selected: the rows are then rendered as CHIRP's
       // generic CSV driver's own.
       sessionId: await ctx.session.currentId(),
@@ -240,28 +282,56 @@ export function createCodeplugIo(ctx: UiContext) {
     log.setStatus(`Exported ${fileName}`);
   }
 
-  async function exportBinaryCodeplug() {
-    if (!state.selectedRadio) {
+  // Build the selected radio's .img from the grid and settings and save it.
+  // The runtime writes the rows into the image the way an upload writes them
+  // to the radio, and refuses the same values, so the export runs the upload's
+  // preflight first: a value the driver rejects (Mode AM on a radio with only
+  // FM and NFM) blocks it as a highlighted cell, rather than reaching the
+  // runtime and coming back as an error with a traceback, which reads as a
+  // defect and is reported to Sentry as one. The image is built for the
+  // session the rows were checked against, from the rows and settings the
+  // check passed; a radio picked while the check ran cancels the export
+  // rather than writing rows checked for another radio. One picked while the
+  // image is built still gets the file it asked for, but the settings the
+  // runtime reports back are that session's, not the new radio's.
+  async function exportBinaryCodeplug(session: RadioSessionHandle | null) {
+    const radio = state.selectedRadio;
+    if (!radio) {
       log.setStatus("Search for and select a radio first.");
+      return;
+    }
+    log.setStatus("Running export preflight validation...");
+    const preflight = await ctx.serial.runUploadPreflight(session);
+    if (preflight.stale) {
+      log.setStatus(`Export cancelled: ${preflight.summary}.`);
+      return;
+    }
+    if (!preflight.valid) {
+      log.setStatus(`Export blocked: ${preflight.summary || "preflight validation failed"}.`);
       return;
     }
     log.setStatus("Preparing CHIRP binary codeplug...");
     const result = await requireRuntimeApi(state).exportImage({
-      sessionId: await ctx.session.currentId(),
-      rows: state.currentRows,
-      settings: ctx.settings.getGroups(),
+      sessionId: await ctx.session.idOf(session),
+      rows: preflight.rows,
+      settings: preflight.settings,
     });
-    ctx.settings.setGroups(result.settings);
-    ctx.settings.render();
+    if (ctx.session.isCurrent(session)) {
+      ctx.settings.setGroups(result.settings);
+      ctx.settings.render();
+    }
     const bytes = base64ToBytes(result.imageBase64 || "");
     const fileName = buildExportFileName(
-      result.vendor || state.selectedRadio.vendor,
-      result.model || state.selectedRadio.model,
+      result.vendor || radio.vendor,
+      result.model || radio.model,
       "img",
     );
     downloadBlob(fileName, new Blob([bytes], { type: "application/octet-stream" }));
+    // A memory that would not decode, and that a row now fills, is an
+    // ordinary one in the image just saved.
+    await ctx.catalog.refreshUnreadableChannels(session, "binary export");
     trackEvent("codeplug_export", {
-      ...radioEventParams(state.selectedRadio),
+      ...radioEventParams(radio),
       ...codeplugParams(state),
       format: "img",
     });
@@ -272,41 +342,51 @@ export function createCodeplugIo(ctx: UiContext) {
     const raw = new Uint8Array(await file.arrayBuffer());
     const imageBase64 = bytesToBase64(raw);
     log.setStatus("Loading CHIRP binary codeplug...");
+    // The session the editor works on until this import is adopted. A
+    // selection made while the import is in flight replaces it, and the
+    // import then gives way rather than override what the user just picked.
+    const previousSession = ctx.session.current();
     const loaded = await requireRuntimeApi(state).loadImage({
       imageBase64,
       module: state.selectedRadio?.module,
       className: state.selectedRadio?.className,
     });
-    const selected = ctx.catalog.selectRadioByDetectedImage(loaded);
-    // The radio that selection made current, which names the image below.
-    const radio = state.selectedRadio;
-    if (!selected || !radio) {
-      throw new Error(
-        `Loaded image radio ${loaded.module}.${loaded.className} is not available in current radio catalog`,
-      );
-    }
-    // The session the selection just adopted: the one the load opened, which
-    // holds this image.
-    const imageSession = ctx.session.current();
-    // Rows first, then the schema built from them: the session holds this
-    // image, so the metadata call below reports the detected driver as the
-    // image configures it, and the row check it runs (dropUnsupportedPowerValues
-    // in web/js/ui/channel-table.ts) has to measure this file's channels rather
-    // than whatever the grid still held from before the import.
-    //
-    // Undone if that call fails, because everything that agrees with these rows
-    // -- the headers, the settings, the rendered grid -- is assigned after it,
-    // and runFileLoad reports a throw from here as a failed import without
-    // re-rendering. Rows left swapped behind a failure notice would show the
-    // user the old codeplug while an export or upload wrote the new one.
-    const previousRows = state.currentRows;
-    state.currentRows = Array.isArray(loaded.rows) ? loaded.rows : [];
+    // The load opened a session for the image's driver, holding the image.
+    // Until it is adopted the previous radio, its session, settings and rows
+    // stay the editor's, so everything the image's editor state needs is read
+    // first and a failure closes only this session: runFileLoad reports a
+    // throw from here as a failed import without re-rendering, and the
+    // editor it leaves must be the one it shows.
+    const imageSessionId = String(loaded.sessionId || "");
+    let radio: CatalogRadio | null;
+    let metadata: RadioMetadata;
     try {
-      await ctx.catalog.loadSelectedRadioMetadata();
+      radio = ctx.catalog.radioForImage(loaded);
+      if (!radio) {
+        throw new Error(
+          `Loaded image radio ${loaded.module}.${loaded.className} is not available in current radio catalog`,
+        );
+      }
+      // Read through the image's session, so it reports the detected driver
+      // as the image configures it.
+      metadata = await ctx.catalog.fetchSessionMetadata(imageSessionId);
     } catch (error) {
-      state.currentRows = previousRows;
+      ctx.session.discard(imageSessionId);
       throw error;
     }
+    if (!ctx.session.isCurrent(previousSession)) {
+      ctx.session.discard(imageSessionId);
+      log.setStatus("Import cancelled: the selected radio changed.");
+      return;
+    }
+    ctx.catalog.adoptImageRadio(radio, imageSessionId);
+    const imageSession = ctx.session.current();
+    // Rows before the schema: applying it runs the row check
+    // (adoptPowerLevels in web/js/ui/channel-table.ts), which has to measure
+    // this file's channels rather than whatever the grid held before.
+    ctx.table.resetUndoHistory();
+    state.currentRows = Array.isArray(loaded.rows) ? loaded.rows : [];
+    ctx.catalog.applyRadioMetadata(metadata);
     ctx.settings.replaceState({
       supported: Array.isArray(loaded.settings) && loaded.settings.length > 0,
       available: Array.isArray(loaded.settings) && loaded.settings.length > 0,
@@ -549,9 +629,15 @@ export function createCodeplugIo(ctx: UiContext) {
 
     dom.exportBinaryEl.addEventListener("click", async () => {
       closeExportMenu();
+      // The session the export is for: a refusal names its settings, which
+      // mean nothing on another radio's panel.
+      const session = ctx.session.current();
       try {
-        await exportBinaryCodeplug();
+        await exportBinaryCodeplug(session);
       } catch (error) {
+        if (ctx.session.isCurrent(session)) {
+          ctx.settings.markRefused(error);
+        }
         log.reportActionError("Binary export", error);
       }
     });

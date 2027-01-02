@@ -164,6 +164,19 @@ test("parseRsgbPayload treats a null data field as an empty result", () => {
   assert.throws(() => parseRsgbPayload({ data: "nope" }), /non-array/);
 });
 
+test("parseRsgbPayload refuses a response with a record that has no id", () => {
+  // dedupeRsgbRecords() keys on the id alone, so a record without one would
+  // fold into another or be kept twice; the response fails instead.
+  for (const id of [undefined, null, "", "199", 0, -1, 1.5]) {
+    assert.throws(
+      () => parseRsgbPayload({ data: [record(), record({ id })] }),
+      /record 1 has no positive integer id/,
+      `id ${JSON.stringify(id)}`,
+    );
+  }
+  assert.throws(() => parseRsgbPayload({ data: [null] }), /record 0 has no positive integer id/);
+});
+
 test("fetchRsgbRecords queries each square without tripping a CORS preflight", async () => {
   const calls = [];
   const records = await fetchRsgbRecords({
@@ -222,6 +235,26 @@ test("a stalled square times out with an error naming what did not answer", asyn
   assert.deepEqual(aborted, ["https://api-beta.rsgb.online/locator/JO01"]);
 });
 
+test("a cancelled fan-out aborts every square and is not reported as a timeout", async () => {
+  const aborted = [];
+  const cancel = new AbortController();
+  const pending = fetchRsgbRecords({
+    squares: ["JO01", "IO91"],
+    timeoutMs: 60000,
+    fetchImpl: stallingFetch(aborted),
+    signal: cancel.signal,
+  });
+  cancel.abort();
+  await assert.rejects(pending, (error) => {
+    assert.doesNotMatch(String(error?.message), /timed out/);
+    return true;
+  });
+  assert.deepEqual(aborted.sort(), [
+    "https://api-beta.rsgb.online/locator/IO91",
+    "https://api-beta.rsgb.online/locator/JO01",
+  ]);
+});
+
 test("the deadline covers the body read, not just the response headers", async () => {
   // fetch() resolves as soon as the headers arrive, so a host that answers 200
   // and then stalls mid-body would slip past a deadline that only wrapped the
@@ -277,7 +310,7 @@ test("rsgbLocatorUrl normalises the locator and base", () => {
   assert.equal(rsgbLocatorUrl("JO01", "http://localhost:8080/"), "http://localhost:8080/locator/JO01");
 });
 
-test("dedupeRsgbRecords keys on id and keeps distinct ports of one callsign", () => {
+test("dedupeRsgbRecords keys on id alone", () => {
   const deduped = dedupeRsgbRecords([
     record({ id: 199 }),
     record({ id: 199 }),
@@ -287,9 +320,10 @@ test("dedupeRsgbRecords keys on id and keeps distinct ports of one callsign", ()
   assert.equal(deduped.length, 3);
   assert.equal(deduped.filter((entry) => entry.repeater === "GB7BSK").length, 2);
 
-  // Records with no usable id fall back to a callsign/band/frequency key.
-  const noIds = dedupeRsgbRecords([record({ id: null }), record({ id: null })]);
-  assert.equal(noIds.length, 1);
+  // Distinct records can share callsign, band and both frequencies (the live
+  // directory has a few); different ids keep them apart.
+  const twins = dedupeRsgbRecords([record({ id: 1 }), record({ id: 2 })]);
+  assert.equal(twins.length, 2);
 });
 
 test("filterRsgbRecords applies distance, band, mode and status", () => {

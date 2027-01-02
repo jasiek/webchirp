@@ -4,6 +4,8 @@ import { rememberBounded } from "./format.ts";
 import { createMapAttribution, renderStaticMap } from "./static-map-view.ts";
 import type { MapMarker } from "./static-map-view.ts";
 import { errorFields } from "../error-details.ts";
+import { createTurnstileTokens, turnstileWaitReason } from "../turnstile.ts";
+import type { TurnstileApi } from "../turnstile.ts";
 
 // Field components for the shared repeater-query modal. Each factory builds
 // its own DOM from a config and returns the same shape:
@@ -27,9 +29,10 @@ const FIELD_ID_PREFIX = "repeater-query-field-";
 
 /**
  * What the position field's preview is showing: nothing yet, a search in
- * flight, an answer, or one of the reasons there is none.
+ * flight, a search waiting on the bot check, an answer, or one of the reasons
+ * there is none.
  */
-export type PreviewState = "off" | "loading" | "ok" | "failed" | "offline" | "blocked" | "needed";
+export type PreviewState = "off" | "loading" | "verifying" | "ok" | "failed" | "offline" | "blocked" | "needed";
 
 /** One choice in a select or checkbox field. */
 export interface FieldOption {
@@ -52,6 +55,20 @@ export interface QueryField {
   value: () => unknown;
   input?: HTMLInputElement;
   tailNodes?: Node[];
+  /** Releases what the field holds outside its own nodes; called before a rebuild. */
+  dispose?: () => void;
+  /** Set by a field every directory request has to wait for (the bot check). */
+  gate?: QueryGate;
+}
+
+/** What a request waits for before it can be sent, as the shell sees it. */
+export interface QueryGate {
+  /** Why a request sent now would have to wait, or "" when it could go at once. */
+  reason(): string;
+  /** Whether a request is already waiting. */
+  waiting(): boolean;
+  /** Calls listener whenever either answer may have changed; returns its unsubscribe. */
+  subscribe(listener: () => void): () => void;
 }
 
 function fieldId(key: string, suffix = ""): string {
@@ -300,6 +317,13 @@ export interface PositionFieldOptions {
   onChange?: (latitudeText: string, longitudeText: string) => void;
   /** Once per drag of the map that moved it. */
   onPan?: () => void;
+  /**
+   * A two-finger pinch on the map asks for this search radius, in km. The
+   * range is a sibling field, so the shell writes it there and answers with
+   * the radius it accepted (clamped to the field's limits), or NaN when there
+   * is no range to change.
+   */
+  onRangeChange?: (km: number) => number;
 }
 
 // A latitude/longitude pair on one row, and a Maidenhead locator sharing its
@@ -322,8 +346,13 @@ export interface PositionFieldOptions {
 // coordinates under the marker, which stays pinned to the centre. `onPan()`
 // fires once per drag that actually moved, so the shell can count it the way
 // it counts geolocation — where the drag ended up is not reported.
+//
+// A two-finger pinch on the map changes the search radius instead: spreading
+// the fingers zooms in, so the ring, which keeps its size on screen, covers
+// less ground. The radius goes out through `onRangeChange(km)`, because the
+// range is a sibling field the shell owns.
 export function createPositionField(
-  { key = "position", locatorPlaceholder, initial = {}, onChange, onPan }: PositionFieldOptions = {},
+  { key = "position", locatorPlaceholder, initial = {}, onChange, onPan, onRangeChange }: PositionFieldOptions = {},
 ) {
   const latitude = document.createElement("input");
   latitude.id = fieldId(key, "latitude");
@@ -492,7 +521,8 @@ export function createPositionField(
   // after it previews the query the form describes (see setMarkers). Held here
   // rather than fetched here because this file contacts no directory.
   //   state:      "ok" once an answer is drawn, "loading" while the next is
-  //               fetched, "failed" when it could not be, "offline" when the
+  //               fetched, "verifying" while its request waits on the bot
+  //               check, "failed" when it could not be, "offline" when the
   //               browser reports no network, "blocked" when no
   //               radio is loaded to import into, "needed" when the source
   //               cannot be queried until a position is set, "off" when there
@@ -507,7 +537,8 @@ export function createPositionField(
   //               without a redraw still describes the squares on screen.
   //   needReason: under "needed", the shell's own sentence for what the form
   //               is still missing -- the sources word it differently, so the
-  //               caption is told rather than guessing.
+  //               caption is told rather than guessing -- and under
+  //               "verifying", where the bot check stands.
   let plot: {
     state: PreviewState;
     points: MapMarker[];
@@ -529,6 +560,8 @@ export function createPositionField(
     // under the map is where the user is already looking for the missing
     // location. Stands in only if the shell passed no reason of its own.
     needed: "Set a location to search this directory.",
+    // The same stand-in rule: the shell passes the check's own sentence.
+    verifying: "Checking you're not a bot...",
   };
 
   // Caption the map with what is drawn on it, not with what was handed in: a
@@ -536,7 +569,7 @@ export function createPositionField(
   // it under a map that has no square for it is worse than not counting it.
   function updateCount(drawn: { inRange: number; outOfRange: number } | null): void {
     plot.drawn = drawn;
-    previewCount.classList.toggle("is-loading", plot.state === "loading");
+    previewCount.classList.toggle("is-loading", plot.state === "loading" || plot.state === "verifying");
     const fixedCaption = FIXED_CAPTIONS[plot.state];
     if (fixedCaption) {
       previewCount.textContent = plot.needReason || fixedCaption;
@@ -572,8 +605,8 @@ export function createPositionField(
     // A drag writes the coordinate fields on every pointermove; redrawing
     // under it would refetch the tile grid dozens of times across one gesture
     // and yank the map out from under the pointer. The drag redraws itself,
-    // when it rebases and when it ends.
-    if (drag) {
+    // when it rebases and when it ends; a pinch, when it ends.
+    if (drag || pinch) {
       return;
     }
     if (previewTimer) {
@@ -598,9 +631,9 @@ export function createPositionField(
   //
   // Never during a drag: a directory answer landing mid-gesture would recentre
   // the tiles under a drag still measuring from the old origin, and the basemap
-  // would jump away from the pointer. endDrag redraws anyway.
+  // would jump away from the pointer. endDrag and endPinch redraw anyway.
   function refreshPreview() {
-    if (drag) {
+    if (drag || pinch) {
       return;
     }
     cancelScheduledPreview();
@@ -633,6 +666,14 @@ export function createPositionField(
   // to count. Null whenever no drag is running.
   let drag: { pointerId: number; startX: number; startY: number; latitude: number; longitude: number; zoom: number; moved: boolean } | null = null;
 
+  // Every pointer down on the map, at its latest position. A second one turns
+  // the gesture into a pinch.
+  const pointers = new Map<number, { x: number; y: number }>();
+
+  // The in-progress pinch: its two pointers, how far apart they started, and
+  // the radius at that moment. Null whenever no pinch is running.
+  let pinch: { ids: number[]; startDistance: number; startRangeKm: number } | null = null;
+
   // Offset the map without redrawing it. The tiles and the repeater squares
   // move (they mark places on the ground); the centre marker and the range
   // ring do not (they mark the position being chosen, always the viewport
@@ -652,6 +693,69 @@ export function createPositionField(
         child.style.transform = pinShift;
       }
     }
+  }
+
+  // Scale the map about the viewport centre without redrawing it. As with a
+  // pan, the tiles and repeater squares move and the marker and ring do not:
+  // the ring keeping its size while the ground grows under it is what shows
+  // the radius shrinking. A square moves with its place but keeps its size.
+  function zoomTiles(scale: number): void {
+    // The canvas is square (see renderPreview), so one centre serves both axes.
+    const centre = lastPreviewWidth / 2;
+    for (const child of (previewCanvas.children as HTMLCollectionOf<HTMLElement>)) {
+      const className = String(child.className || "");
+      const dx = (Number.parseFloat(child.style.left) - centre) * (scale - 1);
+      const dy = (Number.parseFloat(child.style.top) - centre) * (scale - 1);
+      if (className === "repeater-map-tile") {
+        child.style.transformOrigin = "0 0";
+        child.style.transform = `translate(${dx}px, ${dy}px) scale(${scale})`;
+      } else if (className.startsWith("repeater-map-pin")) {
+        child.style.transform = `translate(calc(-50% + ${dx}px), calc(-50% + ${dy}px))`;
+      }
+    }
+  }
+
+  function pinchDistance(): number {
+    const [first, second] = (pinch?.ids ?? []).map((id) => pointers.get(id));
+    return first && second ? Math.hypot(second.x - first.x, second.y - first.y) : 0;
+  }
+
+  // A pinch needs somewhere to send the radius and a radius to start from; a
+  // source with no range filter leaves two fingers doing nothing.
+  function startPinch(): void {
+    if (typeof onRangeChange !== "function" || !(rangeKm > 0)) {
+      return;
+    }
+    pinch = { ids: [...pointers.keys()], startDistance: 0, startRangeKm: rangeKm };
+    pinch.startDistance = pinchDistance();
+    if (!(pinch.startDistance > 0)) {
+      pinch = null;
+    }
+  }
+
+  function movePinch(): void {
+    if (!pinch || typeof onRangeChange !== "function") {
+      return;
+    }
+    const spread = pinchDistance() / pinch.startDistance;
+    if (!(spread > 0)) {
+      return;
+    }
+    const wanted = pinch.startRangeKm / spread;
+    const accepted = onRangeChange(wanted);
+    // Rounding to the field's step is no reason to stop following the
+    // fingers; a limit is, so past one the map stops zooming with them.
+    const scale = Math.abs(accepted - wanted) <= 0.5 ? spread : pinch.startRangeKm / accepted;
+    if (Number.isFinite(scale) && scale > 0) {
+      zoomTiles(scale);
+    }
+  }
+
+  // The tiles are still scaled and only cover the old framing; one real
+  // render at the new radius replaces them.
+  function endPinch(): void {
+    pinch = null;
+    renderPreview();
   }
 
   // Where the centre lands once the map has been dragged by (dx, dy): dragging
@@ -685,6 +789,23 @@ export function createPositionField(
     if (!lastPreviewZoom) {
       return;
     }
+    // A primary pointer starts a gesture afresh, so a pointer whose release
+    // never arrived cannot turn the next single touch into a pinch.
+    if (event.isPrimary !== false) {
+      pointers.clear();
+    }
+    pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    previewCanvas.setPointerCapture?.(event.pointerId);
+    event.preventDefault?.();
+    if (pointers.size > 1) {
+      // The second finger makes it a pinch: whatever the first one dragged
+      // stays dragged, and from here on the fingers set the radius.
+      if (pointers.size === 2 && !pinch) {
+        settleDrag();
+        startPinch();
+      }
+      return;
+    }
     drag = {
       pointerId: event.pointerId,
       startX: event.clientX,
@@ -694,14 +815,23 @@ export function createPositionField(
       zoom: lastPreviewZoom,
       moved: false,
     };
-    // Capture, so a drag that leaves the little map keeps being this map's
-    // drag instead of ending wherever the pointer crossed the border.
-    previewCanvas.setPointerCapture?.(event.pointerId);
+    // Captured above, so a drag that leaves the little map keeps being this
+    // map's drag instead of ending wherever the pointer crossed the border.
     previewCanvas.classList.add("is-panning");
-    event.preventDefault?.();
   });
 
   previewCanvas.addEventListener("pointermove", (event) => {
+    const tracked = pointers.get(event.pointerId);
+    if (tracked) {
+      tracked.x = event.clientX;
+      tracked.y = event.clientY;
+    }
+    if (pinch) {
+      if (pinch.ids.includes(event.pointerId)) {
+        movePinch();
+      }
+      return;
+    }
     if (!drag || event.pointerId !== drag.pointerId) {
       return;
     }
@@ -730,14 +860,30 @@ export function createPositionField(
     panTiles(dx, dy);
   });
 
-  function endDrag(event: PointerEvent): void {
-    if (!drag || (event && event.pointerId !== drag.pointerId)) {
+  function endGesture(event: PointerEvent): void {
+    pointers.delete(event.pointerId);
+    if (pinch) {
+      if (pinch.ids.includes(event.pointerId)) {
+        endPinch();
+      }
+      return;
+    }
+    if (!drag || event.pointerId !== drag.pointerId) {
+      return;
+    }
+    previewCanvas.releasePointerCapture?.(event.pointerId);
+    settleDrag();
+  }
+
+  // Finish the drag where it was left: on release, or when a second finger
+  // turns it into a pinch.
+  function settleDrag(): void {
+    if (!drag) {
       return;
     }
     const moved = drag.moved;
     drag = null;
     previewCanvas.classList.remove("is-panning");
-    previewCanvas.releasePointerCapture?.(event?.pointerId);
     if (!moved) {
       return;
     }
@@ -751,8 +897,8 @@ export function createPositionField(
     }
   }
 
-  previewCanvas.addEventListener("pointerup", endDrag);
-  previewCanvas.addEventListener("pointercancel", endDrag);
+  previewCanvas.addEventListener("pointerup", endGesture);
+  previewCanvas.addEventListener("pointercancel", endGesture);
 
   latitude.addEventListener("input", () => {
     refreshLocatorFromCoords();
@@ -834,7 +980,8 @@ export function createPositionField(
       schedulePreview();
     },
     // Plot what the current filters would return. `state` is "loading" while a
-    // preview is in flight, "ok" with points, "blocked" when the app could not
+    // preview is in flight ("verifying" while it waits on the bot check, with
+    // the check's sentence as `reason`), "ok" with points, "blocked" when the app could not
     // import the answer anyway, or "failed"/"off" when there is nothing to show
     // — the squares already drawn stay put while the next answer is fetched,
     // because blanking the map on every edit would make it flicker through
@@ -850,7 +997,7 @@ export function createPositionField(
       } = {},
     ) => {
       plot.state = state;
-      plot.needReason = state === "needed" ? String(reason || "") : "";
+      plot.needReason = state === "needed" || state === "verifying" ? String(reason || "") : "";
       if (state === "ok") {
         // Only an answer carries the qualifiers; "loading" and "failed" keep
         // the ones describing the squares still on screen.
@@ -899,7 +1046,7 @@ function cityLabel(city: City): string {
   return context ? `${city.name}, ${context}` : city.name;
 }
 
-/** One place the gazetteer (api.codeplug.org /cities) suggests. */
+/** One place the gazetteer (api.webchirp.org /cities) suggests. */
 export interface City {
   name: string;
   region?: string;
@@ -914,6 +1061,12 @@ export interface CityFieldOptions {
   /** The place kept from last time. */
   initial?: {city?: City | null};
   search: (query: string) => Promise<City[]>;
+  /**
+   * What else the answer to search() depends on, such as the countries it is
+   * restricted to. An answer is reused only for the same text in the same
+   * scope.
+   */
+  searchScope?: () => string;
   /** For the debug panel. */
   onError?: (error: unknown) => void;
   onSelect?: (city: City) => void;
@@ -941,6 +1094,7 @@ export function createCityField({
   placeholder = "e.g. Manchester",
   initial = {},
   search,
+  searchScope,
   onError,
   onSelect,
   onClear,
@@ -1043,7 +1197,8 @@ export function createCityField({
   // Bumped on every keystroke, commit and cancel, so a response that lands
   // after a later one has rendered can bow out.
   let searchGeneration = 0;
-  // Answered queries, keyed by the typed text. See CITY_CACHE_LIMIT.
+  // Answered queries, keyed by the search scope and the typed text. See
+  // CITY_CACHE_LIMIT.
   const cache = new Map();
 
   function setNote(text: string): void {
@@ -1170,7 +1325,7 @@ export function createCityField({
     setNote(results.length === 0 ? "No matching places." : "");
   }
 
-  async function runSearch(text: string): Promise<void> {
+  async function runSearch(text: string, cacheKey: string): Promise<void> {
     const generation = searchGeneration;
     let results: City[] = [];
     try {
@@ -1191,7 +1346,7 @@ export function createCityField({
     }
     // A failed lookup is deliberately not cached: the next keystroke should
     // retry rather than replay the outage for the rest of the modal session.
-    rememberBounded(cache, text, results, CITY_CACHE_LIMIT);
+    rememberBounded(cache, cacheKey, results, CITY_CACHE_LIMIT);
     // Superseded by a later keystroke or by a commit while this was in flight.
     if (generation !== searchGeneration) {
       return;
@@ -1221,7 +1376,10 @@ export function createCityField({
     if (typeof search !== "function") {
       return;
     }
-    const cached = cache.get(text);
+    // Read now rather than when the answer lands: the answer is to the scope
+    // the request went out with.
+    const cacheKey = `${searchScope?.() ?? ""}\n${text}`;
+    const cached = cache.get(cacheKey);
     if (cached) {
       showResults(cached, text);
       return;
@@ -1229,7 +1387,7 @@ export function createCityField({
     // The previous verdict belongs to the previous text; left up while the
     // next request runs it reads as the verdict on what is being typed now.
     setNote("");
-    runSearch(text);
+    runSearch(text, cacheKey);
   });
 
   input.addEventListener("keydown", (event) => {
@@ -1322,5 +1480,33 @@ export function createCityField({
     input,
     list,
     clearButton,
+  };
+}
+
+// The Cloudflare Turnstile check a source can require (web/js/turnstile.ts).
+// Not an input: `value()` is the function a query calls for a fresh token, one
+// per request. It goes at the foot of the form, after the map, beside the
+// button it gates, and is invisible unless Cloudflare asks the user to click.
+// The widget loads Cloudflare's script and talks to challenges.cloudflare.com;
+// it sends nothing from the form. Its gate is how the shell holds the button
+// back, and says why, while the check has no token to give.
+export function createTurnstileField(
+  { key, siteKey, load }: { key: string; siteKey: string; load?: () => Promise<TurnstileApi> },
+): QueryField {
+  const container = document.createElement("div");
+  container.className = "modal-turnstile";
+  const tokens = createTurnstileTokens(container, siteKey, load);
+  return {
+    key,
+    nodes: [],
+    tailNodes: [container],
+    focusTarget: null,
+    value: () => tokens.next,
+    dispose: () => tokens.remove(),
+    gate: {
+      reason: () => turnstileWaitReason(tokens.state()),
+      waiting: () => tokens.waiting(),
+      subscribe: (listener) => tokens.subscribe(listener),
+    },
   };
 }

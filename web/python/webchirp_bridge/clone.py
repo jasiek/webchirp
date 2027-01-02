@@ -23,7 +23,10 @@ from webchirp_bridge.radio_memories import (
     _apply_rows_to_radio_instance,
     _read_radio_payload,
 )
-from webchirp_bridge.radio_settings import _validate_and_apply_radio_settings
+from webchirp_bridge.radio_settings import (
+    _raise_for_refused_settings,
+    _validate_and_apply_radio_settings,
+)
 from webchirp_bridge.runtime_errors import RuntimePreconditionError, RuntimeUnsupportedError
 from webchirp_bridge.serial_pipe import WebSerialPipe, _serial_pipe_timeout_seconds
 from webchirp_bridge.session import ImageOrigin, resolve_session
@@ -181,8 +184,7 @@ def _upload_selected_radio_sync(
     """Apply rows onto the session's image and run its driver's sync_out."""
     _ensure_clone_mode_radio(session.radio_cls)
     # Only bytes read from the radio or a file may be written back: a synthetic
-    # offline export is stored on the session but is not a backing image
-    # (FINDINGS: offline-export-is-not-a-radio-image).
+    # offline export is stored on the session but is not a backing image.
     if not session.has_backing_image:
         raise RuntimePreconditionError(
             "No cached radio image for this model. Download from radio first, then upload."
@@ -193,18 +195,18 @@ def _upload_selected_radio_sync(
     # image with that class.
     image_cls = session.image_cls
     radio = session.radio_instance()
-    _apply_rows_to_radio_instance(radio, rows, session)
+    replaced = _apply_rows_to_radio_instance(radio, rows, session)
     settings_result = _validate_and_apply_radio_settings(
         radio, settings_groups or [], apply_changes=True
     )
-    if not settings_result["valid"]:
-        raise RuntimeUnsupportedError("Radio settings validation failed before upload")
+    _raise_for_refused_settings(settings_result, "upload")
     # The pipe is made after preparing the session, because preparing is what
     # reports the transport the pipe has to name; nothing above touches it.
     transport = _prepare_clone_session(image_cls)
     radio.set_pipe(_new_serial_pipe(image_cls, transport))
     radio.sync_out()
     session.record_radio(radio, session.image_origin)
+    session.record_unreadable_channels(session.unreadable_channels - replaced)
     return {"uploaded": True, "settings": settings_result["settings"]}
 
 

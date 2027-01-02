@@ -3,11 +3,16 @@ import { describe, test } from "node:test";
 import { SerialPortMock } from "serialport";
 import { NativeSerialPort } from "../../web/js/native-serial-port.ts";
 import { SerialBridge } from "../../web/js/serial-bridge.ts";
-import { USB_INTERFACE_BUSY } from "../../web/js/serial-errors.ts";
+import {
+  USB_CHIP_SETUP_FAILED,
+  USB_DEVICE_OPEN_FAILED,
+  USB_INTERFACE_BUSY,
+  isUsbChipSetupFailed,
+} from "../../web/js/serial-errors.ts";
 import { assertSerialTransport } from "../../web/js/serial-transport.ts";
 import { WebBluetoothSerialPort } from "../../web/js/webbluetooth-serial.ts";
 import { CdcSerialPort } from "../../web/js/webusb-serial.ts";
-import { makeBluetoothDongle } from "../support/fake-bluetooth.mjs";
+import { makeBluetoothDongle, makeBluetoothRadio } from "../support/fake-bluetooth.mjs";
 import { makeEmitter } from "../support/fake-serial.mjs";
 import { tick } from "../support/globals.mjs";
 import { CHIP_NAMES, createChipLoopbackPort, createEchoPort } from "../support/loopback-harness.mjs";
@@ -25,6 +30,8 @@ import { NodeSerialPort } from "../support/node-serial-port.mjs";
 //                                Web Serial-shaped port
 //   webbluetooth-bt1ad           WebBluetoothSerialPort over the BT-1AD GATT
 //                                fake with TX jumpered to RX
+//   webbluetooth-ffe0            WebBluetoothSerialPort over a radio's own
+//                                FFE0/FFE1 GATT fake, echoing writes
 //   node-serialport              NodeSerialPort over serialport's own
 //                                SerialPortMock (MockBinding, echo on), which
 //                                runs the real stream code without a device
@@ -106,6 +113,18 @@ function bluetoothFixture() {
   };
 }
 
+// A radio's own Bluetooth (FFE0/FFE1): loss is the link dropping, no lines.
+function bluetoothRadioFixture() {
+  const radio = makeBluetoothRadio({ echo: true });
+  return {
+    port: new WebBluetoothSerialPort(radio.device, { settleMs: 0 }),
+    usbDevice: null,
+    deviceLineWrites: NO_SIGNALS,
+    loseDevice: () => radio.device.emit("gattserverdisconnected", { target: radio.device }),
+    loseOtherDevice: () => makeBluetoothRadio().device.emit("gattserverdisconnected", {}),
+  };
+}
+
 let mockPortCount = 0;
 
 // node-serialport over MockBinding. A line change is the binding's set(); loss
@@ -152,6 +171,7 @@ const TRANSPORTS = [
   { name: "cdc-polyfill", create: cdcFixture },
   { name: "webserial-native", create: nativeFixture },
   { name: "webbluetooth-bt1ad", create: bluetoothFixture },
+  { name: "webbluetooth-ffe0", create: bluetoothRadioFixture },
   { name: "node-serialport", create: nodeFixture },
 ];
 
@@ -343,6 +363,25 @@ for (const { name, create } of TRANSPORTS) {
       await port.close();
     });
 
+    // The same loss end to end: whichever the transport notices first -- its
+    // own event, or its streams ending -- the bridge reports it once and holds
+    // nothing after, so a clone is refused rather than offered.
+    test("a lost device is one loss report through the bridge, which then holds nothing", async () => {
+      const fixture = create();
+      const { bridge } = await openThroughBridge(fixture.port);
+      const lost = [];
+      bridge.onPortLost = (info) => lost.push(info);
+
+      fixture.loseDevice();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      assert.equal(lost.length, 1);
+      assert.equal(bridge.port, null);
+      assert.equal(bridge.getPortInfo().connected, false);
+      await assert.rejects(() => bridge.prepareClone(true, true, 0, 57600), /Port is not connected/);
+      assert.equal(lost.length, 1);
+    });
+
     test("usbDevice is the USBDevice behind the port, or null", () => {
       const fixture = create();
       assert.equal(fixture.port.usbDevice, fixture.usbDevice);
@@ -369,19 +408,93 @@ test("every chip driver names a refused interface claim UsbInterfaceBusyError", 
 });
 
 // Only contention is the user's machine. A claim refused for any other reason
-// -- an interface the device lacks -- is this app's mistake and stays a plain
-// Error, so reporting keeps it.
-test("every chip driver leaves other claim failures unnamed", async () => {
+// -- an interface the device lacks -- is this app's mistake: it is named as
+// a chip-setup failure, which reporting keeps, and the claim's own sentence
+// stays.
+test("every chip driver names other claim failures as chip setup failures", async () => {
   for (const chip of CHIP_NAMES) {
     const { port, device } = createChipLoopbackPort(chip, { usb: makeEmitter(), latencyMs: 1 });
     device.claimInterface = async () => {
       throw new DOMException("The interface number provided is not supported by the device in its current configuration.", "NotFoundError");
     };
     await assert.rejects(port.open(OPEN_OPTIONS), (error) => {
-      assert.equal(error.name, "Error", chip);
+      assert.equal(error.name, USB_CHIP_SETUP_FAILED, chip);
       assert.match(error.message, /could not claim USB interface 0: The interface number/);
       return true;
     }, chip);
+  }
+});
+
+// Everything a driver does to its chip after the device is open -- a register
+// read that comes back empty, a control transfer that stalls -- fails as the
+// named chip-setup error, with the driver's own sentence and the failure as
+// its cause, so a connect metric can group these apart from the device and
+// the claim. A browser-named failure in the same window, NetworkError for a
+// device that went away, keeps its name: it says something more exact.
+test("every chip driver names a failure in its own chip setup", async () => {
+  for (const chip of CHIP_NAMES) {
+    const plain = createChipLoopbackPort(chip, { usb: makeEmitter(), latencyMs: 1 });
+    const refusal = new Error("A transfer error has occurred.");
+    plain.device.controlTransferIn = async () => { throw refusal; };
+    plain.device.controlTransferOut = async () => { throw refusal; };
+    await assert.rejects(plain.port.open(OPEN_OPTIONS), (error) => {
+      assert.ok(isUsbChipSetupFailed(error), `${chip}: got ${error.name}`);
+      assert.equal(error.message, refusal.message, chip);
+      assert.equal(error.cause, refusal, chip);
+      return true;
+    }, chip);
+
+    // The interface describing no bulk pair is the same stage: the driver's
+    // own check, after the claim, before any register is touched.
+    const bare = createChipLoopbackPort(chip, { usb: makeEmitter(), latencyMs: 1 });
+    bare.device.configuration.interfaces[0].alternate.endpoints = [];
+    await assert.rejects(bare.port.open(OPEN_OPTIONS), (error) => {
+      assert.ok(isUsbChipSetupFailed(error), `${chip}: got ${error.name}`);
+      assert.match(error.message, /bulk IN\/OUT endpoints not found on interface 0/, chip);
+      return true;
+    }, chip);
+
+    const named = createChipLoopbackPort(chip, { usb: makeEmitter(), latencyMs: 1 });
+    named.device.controlTransferIn = async () => {
+      throw new DOMException("The device was disconnected.", "NetworkError");
+    };
+    named.device.controlTransferOut = async () => {
+      throw new DOMException("The device was disconnected.", "NetworkError");
+    };
+    await assert.rejects(named.port.open(OPEN_OPTIONS), (error) => {
+      assert.equal(error.name, "NetworkError", chip);
+      return true;
+    }, chip);
+  }
+});
+
+// An open refused because the device is gone keeps Chromium's NotFoundError,
+// which analytics counts as a disconnect: the adapter was unplugged after the
+// chooser, while the connect waited on the runtime. The user's machine
+// refusing the device -- the OS (NetworkError) or a missing permission
+// (SecurityError) -- is the named device-open failure, the first of a WebUSB
+// connect's three stages, which reporting drops. A refusal that may be this
+// app's doing, a device already open, keeps the browser's name and stays
+// reported. Every one keeps the chip and the browser's sentence.
+test("every chip driver names the refusals of an open by whose fault they are", async () => {
+  for (const chip of CHIP_NAMES) {
+    for (const [refusal, sentence, expectedName] of [
+      ["NotFoundError", "The device was disconnected.", "NotFoundError"],
+      ["NetworkError", "Failed to open the device.", USB_DEVICE_OPEN_FAILED],
+      ["SecurityError", "Access denied.", USB_DEVICE_OPEN_FAILED],
+      ["InvalidStateError", "The device is already open.", "InvalidStateError"],
+    ]) {
+      const { port, device } = createChipLoopbackPort(chip, { usb: makeEmitter(), latencyMs: 1 });
+      device.open = async () => {
+        throw new DOMException(sentence, refusal);
+      };
+      await assert.rejects(port.open(OPEN_OPTIONS), (error) => {
+        assert.equal(error.name, expectedName, `${chip} ${refusal}`);
+        assert.ok(error.message.endsWith(`: could not open USB device: ${sentence}`), error.message);
+        assert.equal(error.cause?.name, refusal);
+        return true;
+      });
+    }
   }
 });
 
@@ -408,6 +521,7 @@ test("each transport declares the capabilities its adapter has", async () => {
     "cdc-polyfill": { transport: "webusb", framing: true, signals: true, reconfigure: "reopen" },
     "webserial-native": { transport: "webserial", framing: true, signals: true, reconfigure: "reopen" },
     "webbluetooth-bt1ad": { transport: "webbluetooth", framing: false, signals: false, reconfigure: "update" },
+    "webbluetooth-ffe0": { transport: "webbluetooth", framing: false, signals: false, reconfigure: "update" },
     "node-serialport": { transport: "node", framing: true, signals: true, reconfigure: "update" },
   });
 });

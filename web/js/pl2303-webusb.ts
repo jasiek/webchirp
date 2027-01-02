@@ -22,7 +22,6 @@ import type {
   SerialTransport,
   SerialTransportCapabilities,
 } from "./serial-transport.ts";
-import { errorFields } from "./error-details.ts";
 
 export const PROLIFIC_VENDOR_ID = 0x067b;
 
@@ -116,8 +115,10 @@ export function pickPl2303BaudRate(baudRate: number): number {
 }
 
 // Chip-generation detection ladder, following usb-serial-for-android's
-// ProlificSerialDriver.setDeviceType(). `hxStatus` is the result of probing
-// the legacy vendor-read register 0x8080 (HXN chips reject that request).
+// ProlificSerialDriver.setDeviceType() and the kernel's pl2303_detect_type().
+// `hxStatus` is the result of probing the legacy vendor-read register 0x8080
+// (HXN chips reject that request). On USB 2.0, bcdDevice 3.00 is TA or GT and
+// 5.00 is TB or GE, so there only the probe tells legacy from HXN.
 export function detectPl2303Type({ deviceClass, maxPacketSize0, usbVersion, deviceVersion, hxStatus }: {
   deviceClass?: number;
   maxPacketSize0?: number;
@@ -129,14 +130,14 @@ export function detectPl2303Type({ deviceClass, maxPacketSize0, usbVersion, devi
   if (Number(deviceClass) === 0x02 || Number(maxPacketSize0) !== 64) {
     return PL2303_TYPE_01;
   }
+  if (Number(usbVersion) === 0x200 && !hxStatus) {
+    return PL2303_TYPE_HXN;
+  }
   if (Number(deviceVersion) === 0x300 && Number(usbVersion) === 0x200) {
     return PL2303_TYPE_T; // TA
   }
   if (Number(deviceVersion) === 0x500) {
     return PL2303_TYPE_T; // TB
-  }
-  if (Number(usbVersion) === 0x200 && !hxStatus) {
-    return PL2303_TYPE_HXN;
   }
   return PL2303_TYPE_HX;
 }
@@ -224,17 +225,19 @@ export class Pl2303SerialPort extends WebUsbTransport implements SerialTransport
   }
 
   // Probe the legacy vendor-read register: succeeds on HX-family chips,
-  // rejected by HXN silicon. Used only for chip-type detection.
+  // rejected by HXN silicon. Used only for chip-type detection. WebUSB
+  // resolves a STALL with status "stall" rather than rejecting, so the
+  // status decides.
   async _probeHxStatus() {
     try {
-      await this.device.controlTransferIn({
+      const result = await this.device.controlTransferIn({
         requestType: "vendor",
         recipient: "device",
         request: VENDOR_READ_REQUEST,
         value: 0x8080,
         index: 0,
       }, 1);
-      return true;
+      return result?.status === "ok";
     } catch {
       return false;
     }
@@ -320,6 +323,13 @@ export class Pl2303SerialPort extends WebUsbTransport implements SerialTransport
     await this._classInterfaceOut(SET_LINE_REQUEST, 0, coding.buffer);
   }
 
+  // Write DTR|RTS as one absolute value and keep the shadow in step with the
+  // chip, so setSignals() only skips a write the chip has really seen.
+  async _writeControlLines(lines: number): Promise<void> {
+    await this._classInterfaceOut(SET_CONTROL_REQUEST, lines, undefined);
+    this._controlLines = lines;
+  }
+
   async open(options: Partial<SerialOpenOptions> = {}): Promise<void> {
     const baudRate = Number(options.baudRate) || 9600;
     // Checked before the device is touched: a frame this chip cannot carry
@@ -329,52 +339,53 @@ export class Pl2303SerialPort extends WebUsbTransport implements SerialTransport
     // reopening the same port object needs it cleared or no byte ever arrives.
     this._closed = false;
 
-    try {
-      await this.device.open();
-    } catch (error) {
-      throw new Error(`PL2303: could not open USB device: ${errorFields(error).message || error}`);
-    }
-    const configuration = await this._activeConfiguration("PL2303");
-    const iface = configuration.interfaces[0];
-    this._interfaceNumber = iface.interfaceNumber;
-    await this._claimInterface("PL2303", this._interfaceNumber);
+    await this._openDevice("PL2303");
+    await this._setUpChip(async () => {
+      const configuration = await this._activeConfiguration("PL2303");
+      const iface = configuration.interfaces[0];
+      this._interfaceNumber = iface.interfaceNumber;
+      await this._claimInterface("PL2303", this._interfaceNumber);
 
-    // The PL2303 exposes an interrupt IN endpoint (modem status) alongside
-    // the bulk data pair — select bulk endpoints explicitly.
-    for (const endpoint of iface.alternate.endpoints) {
-      if (endpoint.type !== "bulk") {
-        continue;
+      // The PL2303 exposes an interrupt IN endpoint (modem status) alongside
+      // the bulk data pair — select bulk endpoints explicitly.
+      for (const endpoint of iface.alternate.endpoints) {
+        if (endpoint.type !== "bulk") {
+          continue;
+        }
+        if (endpoint.direction === "in") {
+          this._inEndpoint = endpoint.endpointNumber;
+          this._inPacketSize = endpoint.packetSize || this._inPacketSize;
+        } else if (endpoint.direction === "out") {
+          this._outEndpoint = endpoint.endpointNumber;
+        }
       }
-      if (endpoint.direction === "in") {
-        this._inEndpoint = endpoint.endpointNumber;
-        this._inPacketSize = endpoint.packetSize || this._inPacketSize;
-      } else if (endpoint.direction === "out") {
-        this._outEndpoint = endpoint.endpointNumber;
+      if (!this._inEndpoint || !this._outEndpoint) {
+        throw new Error(
+          `PL2303: bulk IN/OUT endpoints not found on interface ${this._interfaceNumber}`,
+        );
       }
-    }
-    if (!this._inEndpoint || !this._outEndpoint) {
-      throw new Error(
-        `PL2303: bulk IN/OUT endpoints not found on interface ${this._interfaceNumber}`,
-      );
-    }
 
-    const descriptor = await this._readDeviceDescriptor();
-    // Only probe the legacy register when the ladder actually needs it.
-    const needsProbe =
-      Number(descriptor.deviceClass) !== 0x02
-      && Number(descriptor.maxPacketSize0) === 64
-      && Number(descriptor.usbVersion) === 0x200
-      && Number(descriptor.deviceVersion) !== 0x300
-      && Number(descriptor.deviceVersion) !== 0x500;
-    const hxStatus = needsProbe ? await this._probeHxStatus() : true;
-    this.chipType = detectPl2303Type({ ...descriptor, hxStatus });
+      const descriptor = await this._readDeviceDescriptor();
+      // Only probe the legacy register when the ladder actually needs it.
+      const needsProbe =
+        Number(descriptor.deviceClass) !== 0x02
+        && Number(descriptor.maxPacketSize0) === 64
+        && Number(descriptor.usbVersion) === 0x200;
+      const hxStatus = needsProbe ? await this._probeHxStatus() : true;
+      this.chipType = detectPl2303Type({ ...descriptor, hxStatus });
 
-    if (!this._isHxn()) {
-      await this._legacyStartup();
-    }
-    await this._purgeBuffers();
-    await this._setFlowControlNone();
-    await this._setLineCoding(baudRate, framing);
+      if (!this._isHxn()) {
+        await this._legacyStartup();
+      }
+      await this._purgeBuffers();
+      await this._setFlowControlNone();
+      await this._setLineCoding(baudRate, framing);
+      // Start with both control lines deasserted and the shadow in sync, so the
+      // first setSignals() call always reflects what the chip is actually doing:
+      // close() leaves the lines as they were, so the chip can still hold DTR or
+      // RTS from an earlier session while a new port object's shadow reads 0.
+      await this._writeControlLines(0);
+    });
 
     this._setupStreams();
     this._watchDisconnect();
@@ -393,8 +404,7 @@ export class Pl2303SerialPort extends WebUsbTransport implements SerialTransport
     if (lines === this._controlLines) {
       return;
     }
-    await this._classInterfaceOut(SET_CONTROL_REQUEST, lines, undefined);
-    this._controlLines = lines;
+    await this._writeControlLines(lines);
   }
 
   // Input control lines, polled from the chip's control-line register (0x87,

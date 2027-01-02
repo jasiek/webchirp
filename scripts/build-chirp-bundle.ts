@@ -6,14 +6,14 @@
 // from the submodule and served from our own origin, plus a small manifest
 // naming the pin, the driver modules inside and the archive's size. Both are
 // named after the pin rather than a content hash: the URL is immutable on
-// GitHub Pages (a pin bump is a new name) without the build having to learn a
+// either host (a pin bump is a new name) without the build having to learn a
 // new hashing rule, and the same pin always produces the same bytes -- the zip
 // carries no timestamps, so a rebuild of an unchanged submodule is
 // byte-identical.
 //
 // Only what the runtime can import goes in. The excluded directories were
 // checked by grepping every import in chirp/chirp/*.py and chirp/chirp/drivers
-// for chirp.cli, chirp.sources and chirp.wxui (none), and for share/,
+// for chirp.cli, chirp.sources, chirp.wxui and chirp.serialtrace (none), and for share/,
 // stock_configs/ and locale/ reads at import time (none: chirp.platform looks
 // for share/ only from the desktop frontend); tests/build/chirp-bundle.mjs
 // keeps that check alive on every pin bump.
@@ -54,6 +54,12 @@ export const CHIRP_BUNDLE_EXCLUDED_DIRS = Object.freeze([
   "wxui",
 ]);
 
+// Top-level modules of chirp/chirp left out for the same reason: only an
+// excluded tree imports them, and they import one. serialtrace (moved out of
+// wxui/ upstream) is the desktop's serial logger: chirp.cli uses it and it
+// imports chirp.wxui.config.
+export const CHIRP_BUNDLE_EXCLUDED_MODULES = Object.freeze(["serialtrace"]);
+
 // The package directory of a CHIRP checkout: either the directory itself or
 // its chirp/ child, whichever holds __init__.py and drivers/.
 export async function resolveChirpPackageDir(inputDir: string): Promise<string> {
@@ -86,7 +92,11 @@ export async function collectChirpBundleFiles(
         if (!excluded.has(entry.name)) {
           await walk(path.join(dir, entry.name), entryRel);
         }
-      } else if (entry.isFile() && entry.name.endsWith(".py")) {
+      } else if (
+        entry.isFile() &&
+        entry.name.endsWith(".py") &&
+        !(rel === "" && CHIRP_BUNDLE_EXCLUDED_MODULES.includes(entry.name.slice(0, -3)))
+      ) {
         files.push({
           archivePath: `chirp/${entryRel}`,
           bytes: await readFile(path.join(dir, entry.name)),

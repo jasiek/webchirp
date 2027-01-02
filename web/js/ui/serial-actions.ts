@@ -20,13 +20,25 @@ import {
   isPortSelectionCancelled,
   isSerialUnsupported,
 } from "../serial-errors.ts";
+import { PORT_LOST_REASONS } from "../serial-bridge.ts";
 import { requireRuntimeApi } from "./state.ts";
 import type { UiContext } from "../types/ui-context.js";
-import type { CatalogRadio } from "../runtime-rpc.ts";
+import type { CatalogRadio, RowIssue, SettingIssue, SettingNode } from "../runtime-rpc.ts";
+import type { ChannelRow } from "./channel-values.ts";
 import type { RadioSessionHandle } from "./state.ts";
+import type { ChosenPortDescription } from "../serial.ts";
+
+// How the status line words a loss the bridge caused itself, by the reason it
+// reports (PORT_LOST_REASONS); any other loss reads as a disconnect, which is
+// what it is to the user whether the adapter went or its stream stopped.
+const PORT_LOST_CAUSES: Readonly<Record<string, string>> = Object.freeze({
+  [PORT_LOST_REASONS.BAUD_RATE_CHANGE]: "Serial port closed while switching to the selected radio's baud rate",
+  [PORT_LOST_REASONS.RECONFIGURE]: "Serial port closed after the radio's driver changed its settings",
+});
 
 const LIVE_RADIO_TITLE = "Live-mode radios are not supported in this UI yet";
 const NO_RADIO_SELECTED_TITLE = "Search for and select a radio first";
+const CLONE_RUNNING_TITLE = "A radio transfer is already running";
 // Shown when a clone is started on a browser without WebAssembly stack
 // switching: CHIRP's clone loops block on the serial bridge through Pyodide's
 // run_sync, which is the one thing in the app that needs JSPI.
@@ -49,10 +61,70 @@ const CLONE_FLOW_OUTCOMES: Readonly<Record<string, { flow: string; outcome: stri
   radio_upload_failure: { flow: FLOWS.RADIO_UPLOAD, outcome: OUTCOMES.FAILED },
 });
 
-export function createSerialActions(ctx: UiContext) {
-  const { dom, state, log, actions } = ctx;
+/** What the preflight before an upload or a binary export found. */
+export interface PreflightResult {
+  valid: boolean;
+  // The selected radio changed while the check ran, or the grid kept changing
+  // under it: nothing was shown, and the write it guarded must not go ahead.
+  stale: boolean;
+  issues: Array<RowIssue | SettingIssue>;
+  // "2 invalid value(s) highlighted in red in channels", or "" with none; for
+  // a stale answer, why it is stale.
+  summary: string;
+  // What the write sends: the rows and settings the check passed, never the
+  // grid read again after it, which an edit made meanwhile may have changed.
+  rows: ChannelRow[];
+  settings: SettingNode[];
+}
 
-  let transportController: { capability?: typeof capability; setPreferredTransport(transport: string): void } | null = null;
+// How many times the preflight runs, when an edit made while it ran keeps
+// superseding its answer, before it gives up on the write.
+const PREFLIGHT_ATTEMPTS = 3;
+
+// The cable behind a connect or a transfer, as the failure metric carries it:
+// the chip family and the USB ids that name a model of adapter. Nothing when
+// no port was chosen (the chooser was dismissed, or the controller has no
+// chooser), so the keys are absent rather than "unknown" and a dashboard's
+// group-by leaves those attempts out. Every key is in METRIC_ATTRIBUTES
+// (web/js/sentry.ts); a hoisted bag because the keys are not at the call
+// site's literal, which the param scanner reads.
+function cableParams(
+  cable: ChosenPortDescription | null | undefined,
+): { chip?: string; usb_vendor_id?: string; usb_product_id?: string } {
+  if (!cable) {
+    return {};
+  }
+  return {
+    chip: cable.chip || "none",
+    usb_vendor_id: cable.usbVendorId || "none",
+    usb_product_id: cable.usbProductId || "none",
+  };
+}
+
+// Say how many values the preflight highlighted and in which view, so a
+// blocked write sends the user to the view that holds them: a settings value
+// is never in the channel grid, whichever view is open.
+function preflightSummary(rowIssues: number, settingIssues: number): string {
+  if (rowIssues > 0 && settingIssues > 0) {
+    return `${rowIssues} invalid value(s) highlighted in red in channels and ${settingIssues} in radio settings`;
+  }
+  if (rowIssues > 0) {
+    return `${rowIssues} invalid value(s) highlighted in red in channels`;
+  }
+  if (settingIssues > 0) {
+    return `${settingIssues} invalid value(s) highlighted in red in radio settings`;
+  }
+  return "";
+}
+
+export function createSerialActions(ctx: UiContext) {
+  const { dom, state, log } = ctx;
+
+  let transportController: {
+    capability?: typeof capability;
+    choosePort(transport: string): Promise<void>;
+    describeChosenPort?(): ChosenPortDescription | null;
+  } | null = null;
   let capability = { supported: false, native: false, webusb: false, webbluetooth: false };
   // Whether this browser can run a clone at all (WebAssembly JSPI). Checked
   // when a connection is started, not at init: the rest of the app works
@@ -63,19 +135,62 @@ export function createSerialActions(ctx: UiContext) {
   // Transport of the active connection, used to show one Disconnect button
   // while any serial transport is connected.
   let transport = "";
+  // The cable behind the active connection, as the chooser described it, so a
+  // transfer's metric can say which adapter it ran over. Cleared with
+  // `transport`: a lost or closed port leaves no cable to attribute to.
+  let connectedCable: ChosenPortDescription | null = null;
+  // Whether a download or upload is in flight, preflight included. Runtime
+  // calls run one at a time (enqueueRuntimeCall in web/js/runtime-rpc.ts), so
+  // nothing pressed meanwhile runs beside the transfer: it waits behind it.
+  // A second Download or Upload would start another transfer the moment this
+  // one ended, usually by timing out; a Disconnect could not interrupt it,
+  // only close the port after it; and a Connect after a port loss would open
+  // its chooser once the user's click had expired. So every serial control
+  // waits for the transfer to end, and so does the radio search: a radio
+  // picked mid-transfer leaves the transfer's result without the radio it ran
+  // against. A lost port still ends it promptly: the bridge fails every read
+  // once the port is gone.
+  let cloneRunning = false;
+  // A connect in flight, and a loss the bridge reported during it. The bridge
+  // reports a loss as soon as it happens, while the connect's own result is
+  // still on its way back through the runtime; dropped as "not connected",
+  // that report was overtaken by the result marking the lost port connected.
+  // It is held instead and applied once the result has been.
+  let connecting = false;
+  let lossDuringConnect: { deviceName?: string; reason?: string } | null = null;
+  // A disconnect in flight. Like a connect, it holds every serial control
+  // until it answers; both are read by updateSerialActionState(), so a
+  // repaint meanwhile (a radio picked, a setting changed) keeps them held.
+  let disconnecting = false;
 
-  // Wire the serial bridge's transport controls (capability + forced transport)
-  // so the UI can offer explicit WebUSB and WebBluetooth connect paths.
+  // Hand over the loss held during a connect, if any, and forget it. A
+  // function rather than a read in place: handlePortLost() sets it while the
+  // connect is awaiting, which narrowing inside connectSerial() cannot see.
+  function takeLossDuringConnect(): { deviceName?: string; reason?: string } | null {
+    const loss = lossDuringConnect;
+    lossDuringConnect = null;
+    return loss;
+  }
+
+  // Wire the serial bridge's transport controls (capability + the chooser for
+  // a forced transport) so the UI can offer explicit WebUSB and WebBluetooth
+  // connect paths.
   function setSerialController(controller: NonNullable<typeof transportController> | null): void {
     transportController = controller || null;
     capability = controller?.capability || capability;
     updateSerialActionState();
   }
 
-  function setSerialButtonsBusy(busy: boolean): void {
-    dom.serialConnectToggleEl.disabled = busy;
-    dom.webusbConnectToggleEl.disabled = busy;
-    dom.webbluetoothConnectToggleEl.disabled = busy;
+  // Mark a transfer as started or finished and repaint the serial controls,
+  // so nothing can be queued behind a running transfer (see cloneRunning).
+  function setCloneRunning(running: boolean): void {
+    cloneRunning = running;
+    updateSerialActionState();
+  }
+
+  // Whether a download or upload is in flight (see cloneRunning).
+  function isCloneRunning(): boolean {
+    return cloneRunning;
   }
 
   // Record whether a clone can run here at all; web/app.ts decides from the
@@ -86,7 +201,11 @@ export function createSerialActions(ctx: UiContext) {
 
   // Connect using the requested transport ("auto", "webusb" or "webbluetooth").
   async function connectSerial(preferredTransport: string): Promise<void> {
-    if (connected) {
+    // A transfer still running after a port loss holds the toggles: a connect
+    // would only wait behind it in the runtime queue, saying "Connecting...".
+    // So does a connect or disconnect already in flight: a second connect
+    // would open another chooser, and its end would release the first early.
+    if (connected || connecting || disconnecting || cloneRunning) {
       return;
     }
     if (!cloneSupported) {
@@ -94,14 +213,23 @@ export function createSerialActions(ctx: UiContext) {
       log.logSerial(CLONE_UNSUPPORTED_MESSAGE);
       return;
     }
-    transportController?.setPreferredTransport(preferredTransport);
-    setSerialButtonsBusy(true);
+    connecting = true;
+    lossDuringConnect = null;
+    updateSerialActionState();
+    // The port the chooser picked, read before the open consumes it: a failed
+    // open is exactly when the metric needs to say which cable. null until the
+    // chooser has answered, so a dismissed chooser reports no cable.
+    let chosen: ChosenPortDescription | null = null;
     try {
       const baudRate = Number(state.selectedRadio?.baudRate || 9600);
       const transportLabel = preferredTransport === "webbluetooth"
         ? " via WebBluetooth"
         : (preferredTransport === "webusb" ? " via WebUSB" : "");
       log.setStatus(`Connecting serial${transportLabel}...`);
+      // Before anything here awaits: the chooser needs this click's user
+      // activation, which can lapse while serialConnect waits on the runtime.
+      await transportController?.choosePort(preferredTransport);
+      chosen = transportController?.describeChosenPort?.() || null;
       const result = await requireRuntimeApi(state).serialConnect({ baudRate });
       connected = Boolean(result?.connected);
       if (result?.deviceName) {
@@ -125,10 +253,17 @@ export function createSerialActions(ctx: UiContext) {
         ...radioEventParams(state.selectedRadio),
         transport: transport || "unknown",
       });
+      connectedCable = chosen;
       recordFlow(FLOWS.SERIAL_CONNECT, OUTCOMES.OK, {
         ...radioEventParams(state.selectedRadio),
+        ...cableParams(chosen),
         transport: transport || "unknown",
       });
+      // The connect did succeed; the port went after it. Said in that order.
+      const loss = takeLossDuringConnect();
+      if (loss) {
+        handlePortLost(loss.deviceName, loss.reason);
+      }
     } catch (error) {
       // A user who closes the browser's port picker lands here too; error_kind
       // separates that from an adapter the browser could not open.
@@ -165,40 +300,50 @@ export function createSerialActions(ctx: UiContext) {
       }
       recordFlow(FLOWS.SERIAL_CONNECT, OUTCOMES.FAILED, {
         ...radioEventParams(state.selectedRadio),
-        // What was being attempted, since nothing was negotiated. Without it a
-        // dashboard grouped by transport counts explicit transports' successes and drops
+        ...cableParams(chosen),
+        // The transport the chosen port would have gone over, when the chooser
+        // got that far, else what was being attempted. Without it a dashboard
+        // grouped by transport counts explicit transports' successes and drops
         // its failures, which reads as a success rate far better than the real
         // one. "auto" is an honest fallback value: the browser was left to choose
         // and the attempt never got far enough to say what it would have
         // chosen.
-        transport: preferredTransport || "auto",
+        transport: chosen?.transport || preferredTransport || "auto",
         error_kind: errorKind,
         error_type: errorType,
       });
       log.reportActionError("Serial connect", error);
       log.logSerial(`ERROR ${errorSummary(error)}`);
     } finally {
-      setSerialButtonsBusy(false);
+      connecting = false;
+      lossDuringConnect = null;
       refreshSerialConnectToggleLabel();
       updateSerialActionState();
     }
   }
 
   async function disconnectSerial() {
-    setSerialButtonsBusy(true);
+    // Disconnect would only wait behind a running transfer, not stop it; a
+    // connect or disconnect already in flight is answered by its own result.
+    if (cloneRunning || connecting || disconnecting) {
+      return;
+    }
+    disconnecting = true;
+    updateSerialActionState();
     try {
       log.setStatus("Disconnecting serial...");
       const result = await requireRuntimeApi(state).serialDisconnect();
       connected = Boolean(result?.connected);
       if (!connected) {
         transport = "";
+        connectedCable = null;
       }
       log.setStatus(result.message || "Serial disconnected.");
     } catch (error) {
       log.reportActionError("Serial disconnect", error);
       log.logSerial(`ERROR ${errorSummary(error)}`);
     } finally {
-      setSerialButtonsBusy(false);
+      disconnecting = false;
       refreshSerialConnectToggleLabel();
       updateSerialActionState();
     }
@@ -206,19 +351,22 @@ export function createSerialActions(ctx: UiContext) {
 
   // The open port is gone: unplugged, powered down with the radio on cables
   // that draw from it, or refused when the bridge reopened it for a driver with
-  // a different baud rate. The bridge has already torn the port down, so the
-  // UI's job is to stop claiming there is a connection — otherwise
-  // Download/Upload stay lit against a port that is gone.
+  // a different baud rate or for a driver's mid-clone settings change. The
+  // bridge has already let go of the port, so the UI's job is to stop claiming
+  // there is a connection — otherwise Download/Upload stay lit against a port
+  // that is gone.
   function handlePortLost(deviceName: string | undefined, reason: string | undefined): void {
     if (!connected) {
+      if (connecting) {
+        lossDuringConnect = { deviceName, reason };
+      }
       return;
     }
     const lostTransport = transport || "unknown";
     connected = false;
     transport = "";
-    const cause = reason === "baud-rate-change"
-      ? "Serial port closed while switching to the selected radio's baud rate"
-      : "Serial port disconnected";
+    connectedCable = null;
+    const cause = PORT_LOST_CAUSES[reason || ""] || "Serial port disconnected";
     log.setStatus(`${cause}; reconnect to continue.`);
     log.logSerial(`${cause}${deviceName ? ` (${deviceName})` : ""}.`);
     trackEvent("serial_port_lost", {
@@ -329,8 +477,19 @@ export function createSerialActions(ctx: UiContext) {
     const selectionBlockedTitle = noRadioSelected
       ? NO_RADIO_SELECTED_TITLE
       : (liveRadioUnsupported ? LIVE_RADIO_TITLE : "");
+    // A running transfer outranks every other reason: it is why nothing here
+    // answers right now, and it clears by itself.
+    const blockedTitle = (cloneRunning ? CLONE_RUNNING_TITLE : "") || selectionBlockedTitle;
+    // A connect or disconnect in flight holds the controls too, until its
+    // result says whether there is a port.
+    const togglesAllowed = actionsAllowed && !cloneRunning && !connecting && !disconnecting;
 
     setLiveRadioSupportWarningVisible(liveRadioUnsupported);
+
+    // Painted here rather than once by setCloneRunning(), like the buttons
+    // below, so no repaint mid-transfer can hand the search back early.
+    dom.radioSearchEl.disabled = !sidebarControlsEnabled || cloneRunning;
+    dom.radioSearchEl.title = cloneRunning ? CLONE_RUNNING_TITLE : "";
 
     // Connect controls by platform capability:
     // - Desktop with native Web Serial: WebSerial toggle.
@@ -355,36 +514,38 @@ export function createSerialActions(ctx: UiContext) {
     }
 
     dom.serialConnectToggleEl.hidden = !showWebSerialToggle;
-    dom.serialConnectToggleEl.disabled = !actionsAllowed;
-    dom.serialConnectToggleEl.title = selectionBlockedTitle
+    dom.serialConnectToggleEl.disabled = !togglesAllowed;
+    dom.serialConnectToggleEl.title = blockedTitle
       || (!capability.supported ? "This browser has no supported serial transport API" : "")
       || (isAndroidPlatform()
         ? "Connect over native Web Serial, for use with Bluetooth serial ports"
         : "");
 
     dom.webusbConnectToggleEl.hidden = !showWebUsbToggle;
-    dom.webusbConnectToggleEl.disabled = !actionsAllowed;
-    dom.webusbConnectToggleEl.title = selectionBlockedTitle
+    dom.webusbConnectToggleEl.disabled = !togglesAllowed;
+    dom.webusbConnectToggleEl.title = blockedTitle
       || "Connect over WebUSB, for use with FTDI, Prolific PL2303, "
         + "WCH CH340/CH341 or Silicon Labs CP2102 adapters";
 
     dom.webbluetoothConnectToggleEl.hidden = !showWebBluetoothToggle;
-    dom.webbluetoothConnectToggleEl.disabled = !actionsAllowed;
-    dom.webbluetoothConnectToggleEl.title = selectionBlockedTitle
-      || "Connect over WebBluetooth to a BT-1AD programming dongle used with Ola Radio";
+    dom.webbluetoothConnectToggleEl.disabled = !togglesAllowed;
+    dom.webbluetoothConnectToggleEl.title = blockedTitle
+      || "Connect over WebBluetooth to a radio with built-in Bluetooth programming, "
+        + "or a BT-1AD programming dongle used with Ola Radio";
 
     // Both clone operations talk to an open port, so neither is offered until
-    // a port has been picked and opened through one of the connect buttons.
-    const cloneAllowed = actionsAllowed && connected;
+    // a port has been picked and opened through one of the connect buttons,
+    // nor while either of them is already running.
+    const cloneAllowed = togglesAllowed && connected;
     const notConnectedTitle = "Connect to a serial port first";
 
     dom.radioDownloadEl.disabled = !cloneAllowed;
-    dom.radioDownloadEl.title = selectionBlockedTitle
+    dom.radioDownloadEl.title = blockedTitle
       || (connected ? "" : notConnectedTitle);
 
     dom.radioUploadEl.disabled = !cloneAllowed || ctx.settings.hasInvalidSettings();
-    if (selectionBlockedTitle) {
-      dom.radioUploadEl.title = selectionBlockedTitle;
+    if (blockedTitle) {
+      dom.radioUploadEl.title = blockedTitle;
       return;
     }
     if (!connected) {
@@ -411,25 +572,41 @@ export function createSerialActions(ctx: UiContext) {
   // days, from a property someone has to go and read; the metric answers it as
   // a rate a dashboard can watch and an alert can fire on, which is what a
   // driver that breaks in a new browser release needs.
+  //
+  // Every outcome carries the transport the clone ran over, successes as well
+  // as failures, because the rate is what reads it. Sentry drops the events of
+  // a driver's own clone failures (isDriverCloneFailure, web/js/sentry.ts), so
+  // a transport that loses bytes shows only here: as a failure rate that moves
+  // with the transport across every driver. It is the one the clone started
+  // with, passed in by the caller, because a port lost mid-clone clears the
+  // connection's transport before the failure arrives.
   function trackCloneOutcome(
     eventName: string,
     radio: CatalogRadio | null,
     startedAt: number,
+    cloneTransport: string,
+    cloneCable: ChosenPortDescription | null,
     params: Record<string, unknown> = {},
   ): void {
     const durationMs = Date.now() - startedAt;
+    const outcomeParams = { transport: cloneTransport || "unknown", ...params };
     trackRadioEvent(eventName, radio, {
       duration_ms: durationMs,
-      ...params,
+      ...outcomeParams,
     });
     const dimensions = CLONE_FLOW_OUTCOMES[eventName];
     if (!radio || !dimensions) {
       return;
     }
+    // The cable rides on the metric only: GA's dimensions are a registered
+    // set (CUSTOM_DIMENSIONS), and the question it answers -- which adapters
+    // clones fail over -- is the metric's. It is the cable the clone started
+    // over, captured with the transport: a port lost mid-clone clears the
+    // connection's, and that loss is the failure a cable most needs to explain.
     recordFlow(
       dimensions.flow,
       dimensions.outcome,
-      { ...radioEventParams(radio), ...params },
+      { ...radioEventParams(radio), ...cableParams(cloneCable), ...outcomeParams },
       durationMs,
     );
   }
@@ -442,37 +619,96 @@ export function createSerialActions(ctx: UiContext) {
     };
   }
 
-  // Validate rows and radio-wide settings before a write, highlighting every
-  // rejected value so the user can see what blocked the upload.
-  async function runUploadPreflight() {
+  // Validate rows and radio-wide settings against session's radio before a
+  // write, highlighting every rejected value so the user can see what blocked
+  // it. An upload runs it, and so does a binary export (codeplug-io), which
+  // writes the same rows into an image and would refuse the same values. The
+  // caller passes the session it will write to: a radio picked while the check
+  // runs makes the answer stale, and a stale answer is neither shown nor
+  // acted on. summary says how many values are highlighted and where.
+  //
+  // What is checked is a copy of the grid and the settings, taken once no
+  // cell is pending, and the caller writes that copy (rows, settings): what
+  // is written is what was checked. The grid is not locked while the check
+  // runs, so an edit committed meanwhile leaves the answer about rows the
+  // grid no longer holds; it is dropped and the check runs again on the grid
+  // as it now stands, up to PREFLIGHT_ATTEMPTS times.
+  async function runUploadPreflight(session: RadioSessionHandle | null): Promise<PreflightResult> {
     if (!state.selectedRadio) {
-      return { valid: false, issues: [{ rowIndex: -1, column: "", message: "No radio selected." }] };
+      return {
+        valid: false,
+        stale: false,
+        issues: [{ rowIndex: -1, column: "", message: "No radio selected." }],
+        summary: "",
+        rows: [],
+        settings: [],
+      };
     }
-    const sessionId = await ctx.session.currentId();
+    for (let attempt = 1; attempt <= PREFLIGHT_ATTEMPTS; attempt += 1) {
+      const result = await runPreflightOnce(session);
+      if (result) {
+        return result;
+      }
+      log.logDebug("PREFLIGHT repeated: the channels or settings changed while it ran.");
+    }
+    return {
+      valid: false,
+      stale: true,
+      issues: [],
+      summary: "the channels kept changing while they were checked",
+      rows: [],
+      settings: [],
+    };
+  }
+
+  // The answer for a preflight whose radio was replaced: nothing is shown, and
+  // the write it guarded is cancelled.
+  function radioChanged(when: string): PreflightResult {
+    log.logDebug(`PREFLIGHT discarded: the selected radio changed ${when}.`);
+    return { valid: false, stale: true, issues: [], summary: "the selected radio changed", rows: [], settings: [] };
+  }
+
+  // One preflight of the grid as it stands once no cell is pending. Null when
+  // the grid or the settings changed before its answer came.
+  async function runPreflightOnce(session: RadioSessionHandle | null): Promise<PreflightResult | null> {
+    await ctx.table.rowChecksSettled();
+    // A radio selected while the cells settled has closed this session, and
+    // idOf() below would throw for it: that is a cancelled write, not a failure.
+    if (!ctx.session.isCurrent(session)) {
+      return radioChanged("while the channels were being checked");
+    }
+    // Copies through JSON, which is also how the runtime call carries them.
+    const rowsText = JSON.stringify(state.currentRows);
+    const settingsText = JSON.stringify(ctx.settings.getGroups());
+    const rows: ChannelRow[] = JSON.parse(rowsText);
+    const checkedSettings: SettingNode[] = JSON.parse(settingsText);
+    const sessionId = await ctx.session.idOf(session);
     const [rowResult, settingsResult] = await Promise.all([
-      requireRuntimeApi(state).validateRowsForUpload({
-        rows: state.currentRows,
-        sessionId,
-      }),
-      requireRuntimeApi(state).validateRadioSettings({
-        settings: ctx.settings.getGroups(),
-        sessionId,
-      }),
+      requireRuntimeApi(state).validateRowsForUpload({ rows, sessionId }),
+      requireRuntimeApi(state).validateRadioSettings({ settings: checkedSettings, sessionId }),
     ]);
+    if (!ctx.session.isCurrent(session)) {
+      return radioChanged("while it ran");
+    }
+    if (JSON.stringify(state.currentRows) !== rowsText || JSON.stringify(ctx.settings.getGroups()) !== settingsText) {
+      return null;
+    }
     const result = rowResult;
     const settingsValidation = settingsResult
-      || { valid: true, issues: [], settings: ctx.settings.getGroups() };
+      || { valid: true, issues: [], settings: checkedSettings };
     // An unavailable reply says the runtime could not read settings, not that
     // the radio has none: keep the panel's tree, and say why in Debug Output.
+    let settings = checkedSettings;
     if (settingsResult && settingsResult.available === false) {
-      if (ctx.settings.getGroups().length > 0) {
+      if (checkedSettings.length > 0) {
         log.logDebug(
           `PREFLIGHT settings unavailable: ${settingsResult.message || "no reason given"}`
             + (settingsResult.error ? ` (${settingsResult.error})` : ""),
         );
       }
     } else {
-      ctx.settings.setGroups(settingsValidation.settings);
+      settings = settingsValidation.settings;
+      ctx.settings.setGroups(settings);
     }
     ctx.settings.ensureActiveTab();
     ctx.settings.clearInvalid();
@@ -489,15 +725,21 @@ export function createSerialActions(ctx: UiContext) {
       );
     }
     ctx.table.applyValidationIssues(issues);
-    if (issues.length > 0) {
-      ctx.table.render();
-    }
+    // Always repaint: clearInvalidHighlights() only emptied the table's
+    // record, so a cell the last preflight flagged keeps its red mark and
+    // note until the grid is drawn from the new one, issues or none.
+    ctx.table.render();
     ctx.settings.render();
+    const settingIssues = settingsValidation.issues || [];
     return {
       valid: Boolean(result?.valid)
         && Boolean(settingsValidation?.valid)
         && ctx.settings.invalidCount() === 0,
-      issues: [...issues, ...(settingsValidation.issues || [])],
+      stale: false,
+      issues: [...issues, ...settingIssues],
+      summary: preflightSummary(issues.length, ctx.settings.invalidCount()),
+      rows,
+      settings,
     };
   }
 
@@ -520,6 +762,12 @@ export function createSerialActions(ctx: UiContext) {
   }
 
   async function downloadFromRadio() {
+    // The button is disabled while a transfer, a connect or a disconnect runs;
+    // this covers a press that reaches the handler anyway, and is neither
+    // reported nor queued behind it.
+    if (cloneRunning || connecting || disconnecting) {
+      return;
+    }
     if (!state.selectedRadio) {
       log.setStatus("Search for and select a radio first.");
       return;
@@ -530,6 +778,10 @@ export function createSerialActions(ctx: UiContext) {
     const radio = state.selectedRadio;
     const session = ctx.session.current();
     const startedAt = Date.now();
+    // As is the transport, which a port lost mid-clone clears (handlePortLost).
+    const cloneTransport = transport;
+    const cloneCable = connectedCable;
+    setCloneRunning(true);
     try {
       trackRadioEvent("radio_download", radio);
       log.setStatus(`Downloading from ${makeModelLabel(radio)}...`);
@@ -537,7 +789,14 @@ export function createSerialActions(ctx: UiContext) {
       const result = await requireRuntimeApi(state).downloadSelectedRadio({
         sessionId: await ctx.session.idOf(session),
       });
-      state.currentRows = result.rows;
+      // Described from the result rather than the editor, which may hold
+      // another codeplug by the time the outcome is reported (see below).
+      const downloaded = codeplugParams({ currentRows: result.rows, codeplugSource: "radio" });
+      if (ctx.session.isCurrent(session)) {
+        // The radio's codeplug replaces the grid's: no undoing back past it.
+        ctx.table.resetUndoHistory();
+        state.currentRows = result.rows;
+      }
       // The schema comes after the rows, and only now: the download just put
       // this radio's image on its session, and the runtime builds column
       // metadata from that image (get_radio_column_metadata in
@@ -546,9 +805,22 @@ export function createSerialActions(ctx: UiContext) {
       // loaded and only the PMR levels blank -- would otherwise leave the grid
       // on the boot-time blank schema, which lists neither the levels these
       // rows carry nor the ones the upload preflight would accept, and which
-      // blanks them outright the next time the radio is re-selected
-      // (dropUnsupportedPowerValues in web/js/ui/channel-table.ts).
+      // rewrites them the next time the radio is re-selected
+      // (adoptPowerLevels in web/js/ui/channel-table.ts).
       await refreshMetadataForDownloadedRadio(session);
+      // An image opened during the transfer took the editor over: its load
+      // waits behind the transfer in the runtime queue and lands while the
+      // schema above is fetched. The radio was read, so this is a success,
+      // but the image's channels and settings stay where they are.
+      if (!ctx.session.isCurrent(session)) {
+        log.setStatus(
+          `${makeModelLabel(radio)} download finished after another codeplug was opened; `
+            + "its channels were not loaded.",
+        );
+        log.logDebug("DOWNLOAD discarded: the editor moved to another session while it ran.");
+        trackCloneOutcome("radio_download_success", radio, startedAt, cloneTransport, cloneCable, downloaded);
+        return;
+      }
       state.currentHeaders = state.radioMetadata.headers?.length
         ? state.radioMetadata.headers
         : (result.headers || []);
@@ -571,20 +843,26 @@ export function createSerialActions(ctx: UiContext) {
         `${makeModelLabel(radio)} download complete (${state.currentRows.length} channels).`
           + undecodedChannelsNote(result.unreadableChannels),
       );
-      trackCloneOutcome("radio_download_success", radio, startedAt, codeplugParams(state));
+      trackCloneOutcome("radio_download_success", radio, startedAt, cloneTransport, cloneCable, downloaded);
       if (result.ident) {
         log.logSerial(`IDENT ${result.ident}`);
       }
     } catch (error) {
-      trackCloneOutcome("radio_download_failure", radio, startedAt, cloneFailureParams(error, "transfer"));
+      trackCloneOutcome("radio_download_failure", radio, startedAt, cloneTransport, cloneCable, cloneFailureParams(error, "transfer"));
       log.reportActionError("Download", error);
       log.logSerial(`ERROR ${errorSummary(error)}`);
     } finally {
       endCloneProgress();
+      setCloneRunning(false);
     }
   }
 
   async function uploadToRadio() {
+    // As in downloadFromRadio(): one transfer at a time, and none behind a
+    // connect or disconnect.
+    if (cloneRunning || connecting || disconnecting) {
+      return;
+    }
     if (!state.selectedRadio) {
       log.setStatus("Search for and select a radio first.");
       return;
@@ -595,13 +873,21 @@ export function createSerialActions(ctx: UiContext) {
     const radio = state.selectedRadio;
     const session = ctx.session.current();
     const startedAt = Date.now();
+    // As is the transport, which a port lost mid-clone clears (handlePortLost).
+    const cloneTransport = transport;
+    const cloneCable = connectedCable;
     // Distinguishes a codeplug CHIRP itself rejected from a transfer that
     // reached the radio and failed there.
     let stage = "preflight";
+    setCloneRunning(true);
     try {
       trackRadioEvent("radio_upload", radio);
       log.setStatus("Running upload preflight validation...");
-      const preflight = await runUploadPreflight();
+      const preflight = await runUploadPreflight(session);
+      if (preflight.stale) {
+        log.setStatus(`Upload cancelled: ${preflight.summary}.`);
+        return;
+      }
       if (!preflight.valid) {
         const count = Array.isArray(preflight.issues) ? preflight.issues.length : 0;
         const blockedColumn = firstIssueColumn(preflight.issues);
@@ -615,11 +901,7 @@ export function createSerialActions(ctx: UiContext) {
           ...codeplugParams(state),
           first_column: blockedColumn,
         });
-        log.setStatus(
-          count > 0
-            ? `Upload blocked: ${count} invalid value(s) highlighted in red in ${actions.currentViewLabel()}.`
-            : "Upload blocked: preflight validation failed.",
-        );
+        log.setStatus(`Upload blocked: ${preflight.summary || "preflight validation failed"}.`);
         return;
       }
       stage = "transfer";
@@ -627,58 +909,54 @@ export function createSerialActions(ctx: UiContext) {
       beginCloneProgress(`Uploading to ${makeModelLabel(radio)}...`);
       const uploadResult = await requireRuntimeApi(state).uploadSelectedRadio({
         sessionId: await ctx.session.idOf(session),
-        rows: state.currentRows,
-        settings: ctx.settings.getGroups(),
+        rows: preflight.rows,
+        settings: preflight.settings,
       });
-      ctx.settings.setGroups(uploadResult.settings);
-      ctx.settings.clearInvalid();
-      ctx.settings.render();
+      // The radio was written either way. The settings it reports back belong
+      // in the editor only while it still holds the session written from,
+      // not an image opened during the write.
+      if (ctx.session.isCurrent(session)) {
+        ctx.settings.setGroups(uploadResult.settings);
+        ctx.settings.clearInvalid();
+        ctx.settings.render();
+        // A memory that would not decode, and that a row now fills, is an
+        // ordinary one on the radio.
+        await ctx.catalog.refreshUnreadableChannels(session, "upload");
+      }
       log.setStatus(`${makeModelLabel(radio)} upload complete.`);
       // codeplug_source is the question this event exists to answer on the
       // write path: whether people upload what they just read off the radio,
       // or a file they brought with them.
-      trackCloneOutcome("radio_upload_success", radio, startedAt, codeplugParams(state));
+      trackCloneOutcome("radio_upload_success", radio, startedAt, cloneTransport, cloneCable, codeplugParams(state));
     } catch (error) {
       // codeplugParams is merged in here as well as on the success and blocked
       // paths, or grouping upload outcomes by codeplug_source would count every
       // success and no failure at all. It is deliberately not done for a failed
       // *download*: there the editor still holds whatever preceded the
       // transfer, so the same dimensions would describe the wrong codeplug.
-      trackCloneOutcome("radio_upload_failure", radio, startedAt, {
+      trackCloneOutcome("radio_upload_failure", radio, startedAt, cloneTransport, cloneCable, {
         ...codeplugParams(state),
         ...cloneFailureParams(error, stage),
       });
+      // A refusal names the written session's settings, which mean nothing
+      // on the panel of an image opened during the write.
+      if (ctx.session.isCurrent(session)) {
+        ctx.settings.markRefused(error);
+      }
       log.reportActionError("Upload", error);
       log.logSerial(`ERROR ${errorSummary(error)}`);
     } finally {
       endCloneProgress();
+      setCloneRunning(false);
     }
   }
 
   function bindEvents() {
-    dom.serialConnectToggleEl.addEventListener("click", () => {
-      if (connected) {
-        disconnectSerial();
-      } else {
-        connectSerial("auto");
-      }
-    });
-
-    dom.webusbConnectToggleEl.addEventListener("click", () => {
-      if (connected) {
-        disconnectSerial();
-      } else {
-        connectSerial("webusb");
-      }
-    });
-
-    dom.webbluetoothConnectToggleEl.addEventListener("click", () => {
-      if (connected) {
-        disconnectSerial();
-      } else {
-        connectSerial("webbluetooth");
-      }
-    });
+    // Each toggle returns its promise, which a browser ignores, so a test's
+    // dispatch() can wait for the whole connect.
+    dom.serialConnectToggleEl.addEventListener("click", () => (connected ? disconnectSerial() : connectSerial("auto")));
+    dom.webusbConnectToggleEl.addEventListener("click", () => (connected ? disconnectSerial() : connectSerial("webusb")));
+    dom.webbluetoothConnectToggleEl.addEventListener("click", () => (connected ? disconnectSerial() : connectSerial("webbluetooth")));
 
     dom.radioDownloadEl.addEventListener("click", () => {
       downloadFromRadio();
@@ -698,11 +976,13 @@ export function createSerialActions(ctx: UiContext) {
     bindEvents,
     setSerialController,
     setCloneSupported,
+    isCloneRunning,
     handlePortLost,
     setSidebarControlsEnabled,
     setBrowserUnsupportedOverlayVisible,
     refreshSerialConnectToggleLabel,
     updateSerialActionState,
     updateCloneProgress,
+    runUploadPreflight,
   };
 }

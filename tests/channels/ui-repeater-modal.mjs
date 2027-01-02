@@ -4,9 +4,11 @@ import path from "node:path";
 import test from "node:test";
 
 import { REPEATER_REQUEST_TIMEOUT_MS } from "../../web/js/request-timeout.ts";
+import { initSentry, resetSentryForTests } from "../../web/js/sentry.ts";
 import { createRepeaterQuery } from "../../web/js/ui/repeater-query.ts";
 import { REQUIRED_ELEMENTS } from "../../web/js/ui/dom.ts";
 import { installIndexPage } from "../support/index-page.mjs";
+import { makeWindow } from "../support/fake-window.mjs";
 import { dispatch } from "../support/ui-interactions.mjs";
 import { repoRoot } from "../support/repo-paths.mjs";
 
@@ -25,6 +27,7 @@ const DOM_KEYS = [
   "channelImportPrzemiennikiEl", "channelImportRepeaterbookEl", "channelImportIrtsEl", "channelImportRsgbEl",
   "repeaterQueryModalEl", "repeaterQueryFormEl", "repeaterQueryTitleEl",
   "repeaterQueryGridEl", "repeaterQueryCancelEl", "repeaterQuerySubmitEl",
+  "repeaterQueryAttributionEl",
 ];
 
 const META_JSON = JSON.stringify({
@@ -124,8 +127,19 @@ function buildHarness({
   // every test that is not about tones wants; a list stands in for a radio
   // whose table is missing the directory's tone.
   toneOptions = null,
+  // The Turnstile site key the deployment would build in; undefined keeps the
+  // blank tag index.html ships, which leaves the check off.
+  turnstileSiteKey = undefined,
+  // The bypass token npm run dev would fill in; undefined keeps the tag blank.
+  turnstileBypassToken = undefined,
 } = {}) {
   const { document } = installIndexPage();
+  if (turnstileSiteKey !== undefined) {
+    document.querySelector('meta[name="webchirp-turnstile-site-key"]').setAttribute("content", turnstileSiteKey);
+  }
+  if (turnstileBypassToken !== undefined) {
+    document.querySelector('meta[name="webchirp-turnstile-bypass-token"]').setAttribute("content", turnstileBypassToken);
+  }
   // index.html ships the meta tag; undefined stands for a deployment without
   // one, so the tag is removed rather than blanked.
   const meta = document.querySelector('meta[name="webchirp-repeater-api-base"]');
@@ -478,6 +492,30 @@ test("submitting sends the selected filters as URL parameters", async () => {
   assert.equal(dom.repeaterQueryModalEl.classList.contains("hidden"), true);
 });
 
+test("only the RepeaterBook modal credits its directory beside the buttons", async () => {
+  const { dom } = buildHarness();
+  installFetch([
+    { match: "/repeaterbook/meta", body: META_JSON },
+    { match: "/przemienniki/meta", body: META_JSON },
+  ]);
+  const link = dom.repeaterQueryAttributionEl;
+
+  await dispatch(dom.channelImportRepeaterbookEl, "click");
+  assert.equal(link.hidden, false);
+  assert.equal(link.textContent, "Data courtesy of RepeaterBook.com");
+  assert.equal(link.getAttribute("href"), "https://www.repeaterbook.com/");
+  assert.equal(link.target, "_blank");
+  // Left of the button bank: the first thing in the row, before Cancel.
+  assert.equal(link.nextElementSibling, dom.repeaterQueryCancelEl);
+  await dispatch(dom.repeaterQueryCancelEl, "click");
+
+  // Another directory's modal must not carry RepeaterBook's credit over.
+  await dispatch(dom.channelImportPrzemiennikiEl, "click");
+  assert.equal(link.hidden, true);
+  assert.equal(link.textContent, "");
+  assert.equal(link.hasAttribute("href"), false);
+});
+
 test("blank optional filters are omitted from the query", async () => {
   const { dom } = buildHarness();
   const calls = installFetch([
@@ -819,6 +857,49 @@ test("the preview draws the range filter's circle and follows edits to it", asyn
   assert.ok(zoomOf() < defaultZoom, "a wider range zooms the preview out");
 });
 
+test("the range shares the working-only row instead of taking one of its own", async () => {
+  const { dom } = buildHarness();
+  const sources = [
+    [dom.channelImportPrzemiennikiEl, () => installFetch([{ match: "/meta", body: META_JSON }])],
+    [dom.channelImportRsgbEl, () => installRsgbFetch({})],
+  ];
+  for (const [sourceButton, installSourceFetch] of sources) {
+    installSourceFetch();
+    await dispatch(sourceButton, "click");
+    const row = fieldByName(dom, "radius").parentElement;
+    assert.equal(row.className, "modal-inline-row");
+    assert.equal(row.parentElement, grid(dom), "the row is the grid cell beside the checkbox's label");
+    assert.equal(fieldByName(dom, "only").parentElement, row);
+    // Its own label rides in the row with it, so the grid still pairs one
+    // label with one control.
+    assert.ok(row.querySelector(`label[for="${fieldByName(dom, "radius").id}"]`));
+    await dispatch(dom.repeaterQueryCancelEl, "click");
+  }
+});
+
+test("a pinch on the map writes the radius into the range box, within its limits", async () => {
+  const { dom } = buildHarness();
+  installRsgbFetch({});
+  await openRsgb(dom);
+  await setPreviewPosition(dom);
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  const canvas = previewCanvas(dom);
+  const range = fieldByName(dom, "radius");
+  const start = Number(range.value);
+
+  await dispatch(canvas, "pointerdown", { pointerId: 1, isPrimary: true, button: 0, clientX: 100, clientY: 100 });
+  await dispatch(canvas, "pointerdown", { pointerId: 2, isPrimary: false, button: 0, clientX: 200, clientY: 100 });
+  // Fingers twice as far apart: the map is twice as close, the ring covers half.
+  await dispatch(canvas, "pointermove", { pointerId: 2, clientX: 300, clientY: 100 });
+  assert.equal(range.value, String(Math.round(start / 2)));
+  // Squeezed far past RSGB's 500 km cap: the box stops at it.
+  await dispatch(canvas, "pointermove", { pointerId: 2, clientX: 101, clientY: 100 });
+  assert.equal(range.value, "500");
+  await dispatch(canvas, "pointerup", { pointerId: 2 });
+  await dispatch(canvas, "pointerup", { pointerId: 1 });
+  assert.equal(fieldByName(dom, "latitude").value, String(PREVIEW_LAT), "a pinch never moves the position");
+});
+
 test("clearing the location empties the persisted position too", async () => {
   const { dom } = buildHarness();
   installFetch([{ match: "/meta", body: META_JSON }]);
@@ -939,7 +1020,7 @@ test("a blank API base hides proxy sources but leaves IRTS available", async () 
   // IRTS remains visible on the default hosted endpoint and reports a service
   // failure when used instead of disappearing with the proxy-backed sources.
   await dispatch(dom.channelImportIrtsEl, "click");
-  assert.deepEqual(calls.map((call) => call.url), ["https://api.codeplug.org/irts/meta"]);
+  assert.deepEqual(calls.map((call) => call.url), ["https://api.webchirp.org/irts/meta"]);
   assert.match(log.errors.join("\n"), /^IRTS modal: Unrouted fetch:/);
 
   // RSGB needs no CORS proxy, so it stays available on such deployments.
@@ -1283,6 +1364,47 @@ test("a country-filtered directory is also queryable on a location alone", async
   assert.equal(countrySelect(dom).value, "", "no country was chosen");
 });
 
+test("a location with the range cleared is not a search until a range or a country bounds it", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { dom, log } = buildHarness();
+  const calls = installFetch([
+    { match: "/przemienniki/meta", body: META_JSON },
+    { match: "/przemienniki", body: "<rxf><perspective>repeater</perspective></rxf>" },
+  ]);
+  await dispatch(dom.channelImportPrzemiennikiEl, "click");
+  const latitude = fieldByName(dom, "latitude");
+  latitude.value = "52.2297";
+  await dispatch(latitude, "input");
+  const longitude = fieldByName(dom, "longitude");
+  longitude.value = "21.0122";
+  await dispatch(longitude, "input");
+  const radius = fieldByName(dom, "radius");
+  radius.value = "";
+  await dispatch(radius, "input");
+  // Past the shell's preview debounce (PREVIEW_QUERY_DEBOUNCE_MS), so the
+  // caption shows what the settled form gets.
+  t.mock.timers.tick(600);
+  await flush();
+
+  // Coordinates without a range bound nothing: the directory sends the whole
+  // of itself, as it does for no filter at all.
+  assert.equal(dom.repeaterQuerySubmitEl.disabled, true);
+  assert.match(dom.repeaterQuerySubmitEl.title, /Set a range or choose a country/);
+  assert.match(previewCaption(dom).textContent, /Set a range or choose a country/);
+
+  // The check behind the gate: a submit that gets past it is refused before
+  // any request, as form input the user can fix.
+  await dispatch(dom.repeaterQueryFormEl, "submit");
+  assert.match(log.rejected.join("\n"), /Set a range or choose a country/);
+  assert.deepEqual(log.errors, []);
+  assert.deepEqual(calls.filter((call) => !call.url.includes("/meta")), [], "nothing but the dictionary was fetched");
+
+  // A country bounds the search on its own, range or not.
+  await chooseCountry(dom, "PL");
+  assert.equal(dom.repeaterQuerySubmitEl.disabled, false);
+  assert.equal(dom.repeaterQuerySubmitEl.title, "");
+});
+
 test("an RSGB query fans out over the squares and inserts the matching repeaters", async () => {
   const { dom, log, table } = buildHarness();
   installGeolocation(LONDON);
@@ -1540,6 +1662,195 @@ test("a second submit while a query is in flight is ignored, not duplicated", as
   assert.equal(dom.repeaterQuerySubmitEl.textContent, "Query API");
 });
 
+// Cancel closes the modal without waiting for the query, so the answer can
+// arrive after the user has moved on to another directory. It must neither
+// insert what was cancelled nor close the dialog that is open by then.
+test("a cancelled query inserts nothing and leaves the next directory's dialog open", async () => {
+  const { query, dom, log, table } = buildHarness();
+  installFetch([{ match: "/repeaterbook/meta", body: META_JSON }]);
+  await dispatch(dom.channelImportRepeaterbookEl, "click");
+  await chooseCountry(dom, "PL");
+
+  // From here on every request waits for the test, so the query is caught
+  // in flight.
+  const { calls, release } = installGatedFetch([{
+    match: "/repeaterbook",
+    body: `
+      <rxf><perspective>radio</perspective><repeaters><repeater>
+        <qra>SR5WA</qra><mode>fm</mode>
+        <qrg type="rx">145.6</qrg><qrg type="tx">145</qrg>
+        <location><latitude>52.2297</latitude><longitude>21.0122</longitude></location>
+      </repeater></repeaters></rxf>
+    `,
+  }]);
+  const pending = dispatch(dom.repeaterQueryFormEl, "submit");
+  await flush();
+  // Only RepeaterBook's requests count. Fetches an earlier test's map preview
+  // still has outstanding look up the current fetch when they start, so on a
+  // slow run some of them arrive at this gate too.
+  const queryCalls = calls.filter((call) => call.url.includes("/repeaterbook"));
+  assert.equal(queryCalls.length, 1, "the query is on its way");
+  await dispatch(dom.repeaterQueryCancelEl, "click");
+  assert.equal(query.isModalOpen(), false);
+  assert.equal(dom.repeaterQuerySubmitEl.disabled, false, "a cancelled query does not hold the button");
+
+  installFetch([{ match: "/przemienniki/meta", body: META_JSON }]);
+  await dispatch(dom.channelImportPrzemiennikiEl, "click");
+  assert.equal(dom.repeaterQueryTitleEl.textContent, "Query przemienniki.net");
+
+  release();
+  await pending;
+  await flush();
+
+  assert.deepEqual(table.inserted, [], "the cancelled answer must not be inserted");
+  assert.equal(query.isModalOpen(), true, "the newer dialog must stay open");
+  assert.equal(dom.repeaterQueryTitleEl.textContent, "Query przemienniki.net");
+  assert.deepEqual(log.errors, []);
+});
+
+// The outcomes the repeater_query flow reports to Sentry metrics, in order,
+// from a stand-in SDK the test installs for itself.
+async function captureRepeaterOutcomes(t) {
+  resetSentryForTests();
+  t.after(resetSentryForTests);
+  const metrics = [];
+  await initSentry(makeWindow(), { loadSdk: async () => ({
+    init() {},
+    withScope() {},
+    captureException() {},
+    metrics: {
+      count: (name, value, options) => metrics.push({ name, ...options }),
+      distribution() {},
+    },
+  }) });
+  return () => metrics
+    .filter((metric) => metric.name === "flow.completed" && metric.attributes.flow === "repeater_query")
+    .map((metric) => metric.attributes.outcome);
+}
+
+// A fetch for the RepeaterBook query that settles only when the test says so,
+// whatever its signal does: the cancelled query has to be quiet however the
+// request it started ends.
+function installHeldQueryFetch() {
+  const calls = [];
+  let settle;
+  const answer = new Promise((resolve, reject) => {
+    settle = { resolve, reject };
+  });
+  Object.defineProperty(globalThis, "fetch", {
+    configurable: true,
+    value: async (url, init) => {
+      calls.push({ url: String(url), init });
+      return answer;
+    },
+  });
+  return { calls, settle };
+}
+
+async function startRepeaterBookQueryAndCancel(dom) {
+  installFetch([{ match: "/repeaterbook/meta", body: META_JSON }]);
+  await dispatch(dom.channelImportRepeaterbookEl, "click");
+  await chooseCountry(dom, "PL");
+  const held = installHeldQueryFetch();
+  const pending = dispatch(dom.repeaterQueryFormEl, "submit");
+  await flush();
+  assert.equal(held.calls.filter((call) => call.url.includes("/repeaterbook")).length, 1, "the query is on its way");
+  await dispatch(dom.repeaterQueryCancelEl, "click");
+  return { ...held, pending };
+}
+
+test("a cancelled query that then fails reports no error and no outcome", async (t) => {
+  const outcomes = await captureRepeaterOutcomes(t);
+  const { dom, log } = buildHarness();
+  const { settle, pending } = await startRepeaterBookQueryAndCancel(dom);
+
+  settle.reject(new TypeError("Failed to fetch"));
+  await pending;
+  await flush();
+
+  // The user walked away from this query: its failure is neither a defect
+  // for the error modal and Sentry nor a failed directory lookup.
+  assert.deepEqual(log.errors, []);
+  assert.deepEqual(log.rejected, []);
+  assert.deepEqual(outcomes(), []);
+  // It is still in the debug panel, traceback and all.
+  assert.ok(
+    log.debug.some((line) => line.startsWith("REPEATERBOOK QUERY CANCELLED") && line.includes("Failed to fetch")),
+    `the abandoned failure is logged: ${log.debug.join(" | ")}`,
+  );
+});
+
+test("a cancelled query whose answer still arrives records no ok outcome", async (t) => {
+  const outcomes = await captureRepeaterOutcomes(t);
+  const { dom, log, table } = buildHarness();
+  const { settle, pending } = await startRepeaterBookQueryAndCancel(dom);
+
+  settle.resolve({ ok: true, status: 200, text: async () => REPEATERBOOK_RXF });
+  await pending;
+  await flush();
+
+  assert.deepEqual(table.inserted, []);
+  assert.deepEqual(log.errors, []);
+  assert.deepEqual(outcomes(), []);
+});
+
+// Cancel stops the transfer itself, not only what happens to its answer: a
+// directory that is slow to answer would otherwise keep downloading for the
+// rest of the request deadline after the user closed the modal on it.
+test("cancelling a query aborts the request it is waiting on", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { dom, log } = buildHarness();
+  installFetch([{ match: "/repeaterbook/meta", body: META_JSON }]);
+  await dispatch(dom.channelImportRepeaterbookEl, "click");
+  await chooseCountry(dom, "PL");
+  const calls = installStalledFetch([{ match: "/repeaterbook", stall: true }]);
+  const pending = dispatch(dom.repeaterQueryFormEl, "submit");
+  await flush();
+  const [request] = calls.filter((call) => call.url.includes("/repeaterbook"));
+  assert.ok(request, "the query is on its way");
+  assert.equal(request.init.signal.aborted, false);
+
+  await dispatch(dom.repeaterQueryCancelEl, "click");
+  assert.equal(request.init.signal.aborted, true, "Cancel aborts the request");
+  await pending;
+  assert.deepEqual(log.errors, []);
+});
+
+test("cancelling an RSGB query aborts every square it is waiting on", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { dom, log } = buildHarness();
+  installGeolocation(LONDON);
+  const calls = installStalledFetch([{ match: "api-beta.rsgb.online", stall: true }]);
+  await openRsgb(dom);
+  await dispatch(geolocateButton(dom), "click");
+  // The preview is debounced on the mocked clock, so every square requested
+  // from here on is the query's.
+  const before = calls.length;
+  const pending = dispatch(dom.repeaterQueryFormEl, "submit");
+  await flush();
+  const squares = calls.slice(before);
+  assert.ok(squares.length > 0, "the squares are in flight");
+
+  await dispatch(dom.repeaterQueryCancelEl, "click");
+  assert.deepEqual(squares.filter((call) => !call.init.signal.aborted).map((call) => call.url), []);
+  await pending;
+  assert.deepEqual(log.errors, []);
+});
+
+test("a query that runs to the end still records its outcome", async (t) => {
+  const outcomes = await captureRepeaterOutcomes(t);
+  const { dom } = buildHarness();
+  installFetch([
+    { match: "/repeaterbook/meta", body: META_JSON },
+    { match: "/repeaterbook", body: REPEATERBOOK_RXF },
+  ]);
+  await dispatch(dom.channelImportRepeaterbookEl, "click");
+  await chooseCountry(dom, "PL");
+  await dispatch(dom.repeaterQueryFormEl, "submit");
+
+  assert.deepEqual(outcomes(), ["ok"]);
+});
+
 // --- Request deadline --------------------------------------------------------
 
 // A host that accepts the connection and then answers nothing used to leave the
@@ -1711,6 +2022,48 @@ test("the chosen city persists across a reopen and a source switch", async () =>
   assert.equal(fieldByName(dom, "latitude").value, "50.061430");
 });
 
+// The countries= of every gazetteer request so far, in order.
+function cityLookupCountries(calls) {
+  return calls
+    .filter((call) => call.url.includes("/cities"))
+    .map((call) => new URL(call.url).searchParams.get("countries"));
+}
+
+async function typeCity(dom, text) {
+  const city = fieldByName(dom, "city");
+  city.value = text;
+  await dispatch(city, "input");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+test("a place name lookup is limited to the offered countries, then to the chosen one", async () => {
+  const { dom } = buildHarness();
+  const calls = installFetch([{ match: "/meta", body: META_JSON }, { match: "/cities", body: KRAKOW_JSON }]);
+
+  await dispatch(dom.channelImportPrzemiennikiEl, "click");
+  // No country chosen: every country the picker lists, since a place outside
+  // them is somewhere the directory has nothing near.
+  await typeCity(dom, "krak");
+  const select = countrySelect(dom);
+  select.value = "PL";
+  await dispatch(select, "change");
+  // The same text again: the answer for every country is not the answer for
+  // one, so it is asked for rather than replayed from the field's cache.
+  await typeCity(dom, "krak");
+
+  assert.deepEqual(cityLookupCountries(calls), ["DE,PL", "PL"]);
+});
+
+test("an RSGB place name lookup stays in the UK", async () => {
+  const { dom } = buildHarness();
+  const calls = installFetch([{ match: "/cities", body: KRAKOW_JSON }]);
+
+  await dispatch(dom.channelImportRsgbEl, "click");
+  await typeCity(dom, "manch");
+
+  assert.deepEqual(cityLookupCountries(calls), ["GB"]);
+});
+
 test("restoring a city costs no lookup", async () => {
   const { dom } = buildHarness();
   const calls = installFetch([
@@ -1806,7 +2159,8 @@ const PREVIEW_LON = 20.5;
 // The caption under the map preview, which is the field's own element rather
 // than anything web/js/ui/dom.ts knows about.
 function previewCaption(dom) {
-  const match = descendants(grid(dom)).find((el) => el.className === "modal-map-preview-count");
+  // By class, not className: a caption that is waiting is also "is-loading".
+  const match = descendants(grid(dom)).find((el) => el.classList.contains("modal-map-preview-count"));
   assert.ok(match, "the map preview has a caption");
   return match;
 }
@@ -2185,4 +2539,350 @@ test("a cached body is only reused when it covers the widened area too", async (
   // leaves nothing beyond that ring to dim, so the map would claim there is
   // nothing just outside while the repeater at 32 km went unfetched.
   assert.equal(previewCaption(dom).textContent, "2 in range, 1 just outside");
+});
+
+// Cloudflare's turnstile global as the widget sees it: each render or reset
+// issues the next token a moment later, as the real widget does once its
+// challenge passes. Installed on the page's window, which the page reset
+// restores after each test.
+function installFakeTurnstile() {
+  const fake = { rendered: [], removed: [], issued: 0 };
+  let options = null;
+  const issue = () => queueMicrotask(() => {
+    fake.issued += 1;
+    options.callback(`token-${fake.issued}`);
+  });
+  window.turnstile = {
+    render(container, renderOptions) {
+      options = renderOptions;
+      fake.rendered.push({ container, sitekey: renderOptions.sitekey });
+      issue();
+      return "widget-1";
+    },
+    reset() {
+      issue();
+    },
+    remove(widgetId) {
+      fake.removed.push(widgetId);
+    },
+  };
+  return fake;
+}
+
+const REPEATERBOOK_RXF = "<rxf><perspective>radio</perspective><repeaters></repeaters></rxf>";
+
+test("with a site key, the RepeaterBook form carries a Turnstile check and every request a fresh token", async () => {
+  const { dom, table } = buildHarness({ turnstileSiteKey: "0x4AAAAAAATestSiteKey" });
+  const fake = installFakeTurnstile();
+  const calls = installFetch([
+    { match: "/repeaterbook/meta", body: META_JSON },
+    { match: "/repeaterbook", body: REPEATERBOOK_RXF },
+  ]);
+
+  await dispatch(dom.channelImportRepeaterbookEl, "click");
+  const container = grid(dom).querySelector(".modal-turnstile");
+  assert.ok(container, "the RepeaterBook form has a Turnstile container");
+  // At the foot of the form, after the map, beside the button it gates.
+  assert.equal(grid(dom).lastElementChild, container);
+  await setPreviewPosition(dom);
+  await afterPreviewQuery();
+  // Wider than the 45 km the 30 km preview fetched, so the query has to ask
+  // for itself -- with the token the widget issued after the preview's.
+  await editField(dom, "radius", "50");
+  assert.equal(dom.repeaterQuerySubmitEl.disabled, false, "a token is waiting for the query");
+  await dispatch(dom.repeaterQueryFormEl, "submit");
+
+  assert.deepEqual(fake.rendered.map((entry) => [entry.container, entry.sitekey]), [[container, "0x4AAAAAAATestSiteKey"]]);
+  const requests = calls.filter((call) => !call.url.includes("/meta"));
+  assert.equal(requests.length, 2, "a preview and the query");
+  const tokens = requests.map((call) => call.init.headers["CF-Turnstile-Response"]);
+  assert.ok(tokens.every((token) => /^token-\d+$/.test(token)), `every request carries a token: ${tokens}`);
+  assert.notEqual(tokens[0], tokens[1], "a token is spent on one request only");
+  assert.equal(table.inserted.length, 1);
+});
+
+test("only RepeaterBook asks for a Turnstile token, and only when a site key is built in", async () => {
+  const { dom } = buildHarness({ turnstileSiteKey: "0x4AAAAAAATestSiteKey" });
+  installFakeTurnstile();
+  const calls = installFetch([
+    { match: "/przemienniki/meta", body: META_JSON },
+    { match: "/przemienniki", body: "<rxf><perspective>repeater</perspective></rxf>" },
+  ]);
+  await dispatch(dom.channelImportPrzemiennikiEl, "click");
+  await chooseCountry(dom, "PL");
+  await dispatch(dom.repeaterQueryFormEl, "submit");
+  assert.equal(grid(dom).querySelector(".modal-turnstile"), null);
+  assert.equal(queryUrl(calls).pathname, "/przemienniki");
+  assert.equal(calls.find((call) => !call.url.includes("/meta")).init.headers["CF-Turnstile-Response"], undefined);
+
+  const unkeyed = buildHarness();
+  const unkeyedCalls = installFetch([
+    { match: "/repeaterbook/meta", body: META_JSON },
+    { match: "/repeaterbook", body: REPEATERBOOK_RXF },
+  ]);
+  await dispatch(unkeyed.dom.channelImportRepeaterbookEl, "click");
+  await chooseCountry(unkeyed.dom, "PL");
+  await dispatch(unkeyed.dom.repeaterQueryFormEl, "submit");
+  assert.equal(grid(unkeyed.dom).querySelector(".modal-turnstile"), null);
+  assert.equal(unkeyedCalls.find((call) => !call.url.includes("/meta")).init.headers["CF-Turnstile-Response"], undefined);
+});
+
+test("with a bypass token, RepeaterBook sends it as a Bearer credential and renders no check", async () => {
+  const bypass = "0123456789abcdef0123456789abcdef";
+  // A site key as well, to show the token wins: the widget would only make
+  // the user wait for a token the request no longer needs.
+  const { dom, table } = buildHarness({ turnstileSiteKey: "0x4AAAAAAATestSiteKey", turnstileBypassToken: bypass });
+  const fake = installFakeTurnstile();
+  const calls = installFetch([
+    { match: "/repeaterbook/meta", body: META_JSON },
+    { match: "/repeaterbook", body: REPEATERBOOK_RXF },
+  ]);
+  await dispatch(dom.channelImportRepeaterbookEl, "click");
+  assert.equal(grid(dom).querySelector(".modal-turnstile"), null);
+  await setPreviewPosition(dom);
+  await afterPreviewQuery();
+  await editField(dom, "radius", "50");
+  assert.equal(dom.repeaterQuerySubmitEl.disabled, false);
+  await dispatch(dom.repeaterQueryFormEl, "submit");
+
+  assert.deepEqual(fake.rendered, []);
+  const requests = calls.filter((call) => !call.url.includes("/meta"));
+  assert.equal(requests.length, 2, "a preview and the query");
+  for (const request of requests) {
+    assert.deepEqual(request.init.headers, { Authorization: `Bearer ${bypass}` });
+  }
+  assert.equal(table.inserted.length, 1);
+
+  // Only RepeaterBook's API asks for it, so no other directory is sent it.
+  const przemiennikiCalls = installFetch([
+    { match: "/przemienniki/meta", body: META_JSON },
+    { match: "/przemienniki", body: "<rxf><perspective>repeater</perspective></rxf>" },
+  ]);
+  await dispatch(dom.channelImportPrzemiennikiEl, "click");
+  await chooseCountry(dom, "PL");
+  await dispatch(dom.repeaterQueryFormEl, "submit");
+  assert.equal(przemiennikiCalls.find((call) => !call.url.includes("/meta")).init.headers.Authorization, undefined);
+});
+
+test("switching away from RepeaterBook removes its Turnstile widget", async () => {
+  const { dom } = buildHarness({ turnstileSiteKey: "0x4AAAAAAATestSiteKey" });
+  const fake = installFakeTurnstile();
+  installFetch([
+    { match: "/meta", body: META_JSON },
+  ]);
+  await dispatch(dom.channelImportRepeaterbookEl, "click");
+  // Let the script promise settle so the widget is rendered.
+  await new Promise((resolve) => setImmediate(resolve));
+  await dispatch(dom.channelImportPrzemiennikiEl, "click");
+  assert.deepEqual(fake.removed, ["widget-1"]);
+});
+
+// A turnstile global the test answers by hand: nothing is issued until the test
+// says so, and every other report the widget can make is one call away. reset()
+// does nothing, so a spent token leaves the widget checking until the next
+// issue().
+function installManualTurnstile() {
+  let options = null;
+  window.turnstile = {
+    render(_container, renderOptions) {
+      options = renderOptions;
+      return "widget-1";
+    },
+    reset() {},
+    remove() {},
+  };
+  return {
+    issue: (token) => options.callback(token),
+    interactive: () => options["before-interactive-callback"](),
+    ticked: () => options["after-interactive-callback"](),
+    fails: (code) => options["error-callback"](code),
+    expires: () => options["expired-callback"](),
+    timesOut: () => options["timeout-callback"](),
+  };
+}
+
+const TURNSTILE_TEST_SITE_KEY = "0x4AAAAAAATestSiteKey";
+const CHECKING = "Checking you're not a bot...";
+const TICK_THE_BOX = "Tick “Verify you are human” below to continue.";
+
+// What the user can see of the button's state: whether it can be pressed, the
+// title a hover shows, and the caption under the map, which is the same reason
+// for a screen with no hover.
+function submitState(dom) {
+  const caption = previewCaption(dom);
+  return {
+    disabled: dom.repeaterQuerySubmitEl.disabled,
+    title: dom.repeaterQuerySubmitEl.title,
+    caption: caption.hidden ? "" : caption.textContent,
+  };
+}
+
+test("Query API waits for the bot check when the search needs a request of its own, and says why", async () => {
+  const { dom } = buildHarness({ turnstileSiteKey: TURNSTILE_TEST_SITE_KEY });
+  const turnstile = installManualTurnstile();
+  const calls = installFetch([
+    { match: "/repeaterbook/meta", body: META_JSON },
+    { match: "/repeaterbook", body: REPEATERBOOK_RXF },
+  ]);
+  await dispatch(dom.channelImportRepeaterbookEl, "click");
+  // A country-wide search: no position, so no preview, and the query is a
+  // request of its own.
+  await chooseCountry(dom, "PL");
+  assert.deepEqual(submitState(dom), { disabled: true, title: CHECKING, caption: CHECKING });
+
+  await flush();
+  turnstile.interactive();
+  assert.deepEqual(submitState(dom), { disabled: true, title: TICK_THE_BOX, caption: TICK_THE_BOX });
+  turnstile.ticked();
+  assert.deepEqual(submitState(dom), { disabled: true, title: CHECKING, caption: CHECKING });
+
+  const failed = "The bot check failed (Cloudflare error 600010); retrying...";
+  turnstile.fails("600010");
+  assert.deepEqual(submitState(dom), { disabled: true, title: failed, caption: failed });
+  const timedOut = "The bot check timed out; checking again...";
+  turnstile.timesOut();
+  assert.deepEqual(submitState(dom), { disabled: true, title: timedOut, caption: timedOut });
+
+  turnstile.issue("token-a");
+  assert.deepEqual(submitState(dom), { disabled: false, title: "", caption: "" });
+  const expired = "The bot check expired; checking again...";
+  turnstile.expires();
+  assert.deepEqual(submitState(dom), { disabled: true, title: expired, caption: expired });
+
+  turnstile.issue("token-b");
+  assert.equal(dom.repeaterQuerySubmitEl.disabled, false);
+  await dispatch(dom.repeaterQueryFormEl, "submit");
+  const query = calls.find((call) => !call.url.includes("/meta"));
+  assert.equal(query.init.headers["CF-Turnstile-Response"], "token-b", "the expired token was never sent");
+});
+
+test("while a preview waits for the bot check, the map and the button say so", async () => {
+  const { dom } = buildHarness({ turnstileSiteKey: TURNSTILE_TEST_SITE_KEY });
+  const turnstile = installManualTurnstile();
+  const calls = installFetch([
+    { match: "/repeaterbook/meta", body: META_JSON },
+    { match: "/repeaterbook", body: previewRxf(NEAR_11KM) },
+  ]);
+  await dispatch(dom.channelImportRepeaterbookEl, "click");
+  await setPreviewPosition(dom);
+  await afterPreviewQuery();
+
+  // The preview has asked for a token and is waiting; Query API would wait for
+  // the same one.
+  assert.deepEqual(submitState(dom), { disabled: true, title: CHECKING, caption: CHECKING });
+  turnstile.interactive();
+  assert.deepEqual(submitState(dom), { disabled: true, title: TICK_THE_BOX, caption: TICK_THE_BOX });
+
+  turnstile.issue("token-a");
+  // The token went to the preview's request, and Query API will take that
+  // request's answer: it waits for no second check, so it can be pressed now.
+  assert.equal(dom.repeaterQuerySubmitEl.disabled, false);
+  assert.equal(dom.repeaterQuerySubmitEl.title, "");
+  await flush();
+  assert.equal(previewCaption(dom).textContent, "1 in range");
+  assert.deepEqual(previewCalls(calls, "/repeaterbook").map((call) => call.init.headers["CF-Turnstile-Response"]), ["token-a"]);
+});
+
+test("with a location but no range, the caption follows the bot check as the button does", async () => {
+  const { dom } = buildHarness({ turnstileSiteKey: TURNSTILE_TEST_SITE_KEY });
+  const turnstile = installManualTurnstile();
+  installFetch([
+    { match: "/repeaterbook/meta", body: META_JSON },
+    { match: "/repeaterbook", body: REPEATERBOOK_RXF },
+  ]);
+  await dispatch(dom.channelImportRepeaterbookEl, "click");
+  // The country bounds the search, so the form can be submitted once the bot
+  // check passes; with the Range box cleared the map has nothing to preview,
+  // and the caption under it is the button's reason, as with no location.
+  await chooseCountry(dom, "PL");
+  await setPreviewPosition(dom);
+  await editField(dom, "radius", "");
+  await afterPreviewQuery();
+  await flush();
+  assert.deepEqual(submitState(dom), { disabled: true, title: CHECKING, caption: CHECKING });
+
+  turnstile.interactive();
+  assert.deepEqual(submitState(dom), { disabled: true, title: TICK_THE_BOX, caption: TICK_THE_BOX });
+  turnstile.ticked();
+  assert.deepEqual(submitState(dom), { disabled: true, title: CHECKING, caption: CHECKING });
+  turnstile.issue("token-a");
+  assert.deepEqual(submitState(dom), { disabled: false, title: "", caption: "" });
+  const expired = "The bot check expired; checking again...";
+  turnstile.expires();
+  assert.deepEqual(submitState(dom), { disabled: true, title: expired, caption: expired });
+});
+
+// No usable frequency: the import reports it as a frequency skip.
+function unusableRepeaterAt(latitude, call) {
+  return `
+    <repeater>
+      <qra>SR${call}</qra><mode>fm</mode>
+      <location><latitude>${latitude}</latitude><longitude>${PREVIEW_LON}</longitude></location>
+    </repeater>
+  `;
+}
+
+test("Query API inserts what the map preview already fetched, cut to its radius, without asking again", async () => {
+  const { dom, table, log } = buildHarness({ turnstileSiteKey: TURNSTILE_TEST_SITE_KEY });
+  installFakeTurnstile();
+  const calls = installFetch([
+    { match: "/repeaterbook/meta", body: META_JSON },
+    {
+      match: "/repeaterbook",
+      body: previewRxf(NEAR_11KM, NEAR_21KM, unusableRepeaterAt(PREVIEW_LAT + 0.1, "U1"), unusableRepeaterAt(PREVIEW_LAT + 0.189, "U2")),
+    },
+  ]);
+  await dispatch(dom.channelImportRepeaterbookEl, "click");
+  await setPreviewPosition(dom);
+  await editField(dom, "radius", "20");
+  await afterPreviewQuery();
+  assert.match(previewCaption(dom).textContent, /^1 in range, 1 just outside/);
+  assert.equal(dom.repeaterQuerySubmitEl.disabled, false);
+
+  await dispatch(dom.repeaterQueryFormEl, "submit");
+
+  const requests = calls.filter((call) => !call.url.includes("/meta"));
+  assert.equal(requests.length, 1, "only the preview's request");
+  assert.equal(new URL(requests[0].url).searchParams.get("range"), "30");
+  // What the directory would have sent for 20 km: the station at 11 km, and
+  // only the unusable entry inside the ring among the skips.
+  assert.deepEqual(table.inserted[0].rows.map((row) => row.Name), ["SRA"]);
+  assert.ok(log.statuses.includes("Inserted 1 channel(s); skipped 1 outside its frequency range."), log.statuses.join("\n"));
+  assert.ok(log.debug.some((line) => /range=20.*\(answered from the map preview\)$/.test(line)), log.debug.join("\n"));
+});
+
+test("Query API pressed while the preview's request is on its way takes that answer", async () => {
+  const { dom, table } = buildHarness({ turnstileSiteKey: TURNSTILE_TEST_SITE_KEY });
+  installFakeTurnstile();
+  const calls = [];
+  let releasePreview;
+  const previewHeld = new Promise((resolve) => {
+    releasePreview = resolve;
+  });
+  Object.defineProperty(globalThis, "fetch", {
+    configurable: true,
+    value: async (url, init) => {
+      const text = String(url);
+      calls.push({ url: text, init });
+      if (text.includes("/meta")) {
+        return { ok: true, status: 200, text: async () => META_JSON };
+      }
+      await previewHeld;
+      return { ok: true, status: 200, text: async () => previewRxf(NEAR_11KM) };
+    },
+  });
+  await dispatch(dom.channelImportRepeaterbookEl, "click");
+  await setPreviewPosition(dom);
+  await afterPreviewQuery();
+  assert.equal(calls.filter((call) => !call.url.includes("/meta")).length, 1, "the preview is on its way");
+  assert.equal(dom.repeaterQuerySubmitEl.disabled, false, "its token is spent, so nothing waits on the check");
+
+  const submitted = dispatch(dom.repeaterQueryFormEl, "submit");
+  await flush();
+  releasePreview();
+  await submitted;
+  await flush();
+
+  assert.equal(calls.filter((call) => !call.url.includes("/meta")).length, 1, "the query asked nothing of its own");
+  assert.deepEqual(table.inserted[0].rows.map((row) => row.Name), ["SRA"]);
 });

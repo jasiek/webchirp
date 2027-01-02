@@ -546,9 +546,8 @@ function slugFor(radio: Pick<CatalogEntry, "vendor" | "model">): string {
 }
 
 // A vendor hub's filename. Hubs sit in the same flat directory as the model
-// pages so that introducing them moved no model page: GitHub Pages serves
-// static files with no redirect rules available, so a URL that changes is a
-// URL whose accumulated ranking starts again from zero.
+// pages so that introducing them moved no model page: a URL that changes is
+// a URL whose accumulated ranking starts again from zero.
 function vendorSlugFor(vendor: string): string {
   return slugify(vendor);
 }
@@ -1050,6 +1049,7 @@ function renderSitemap(
   const urls = [
     `${baseUrl}/`,
     `${baseUrl}/about.html`,
+    `${baseUrl}/privacy.html`,
     `${baseUrl}/radios/index.html`,
     ...vendorSlugs.map((slug) => `${baseUrl}/radios/${slug}.html`),
     ...radios.map((radio) => `${baseUrl}/radios/${slugFor(radio)}.html`),

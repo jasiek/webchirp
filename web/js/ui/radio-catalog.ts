@@ -1,7 +1,7 @@
 import { requireRuntimeApi } from "./state.ts";
-import { makeModelLabel } from "./format.ts";
+import { errorSummary, makeModelLabel } from "./format.ts";
 import { radioEventParams, trackEvent } from "./analytics.ts";
-import { DEFAULT_DRIVER_SET, QUANSHENG_UNOFFICIAL_DRIVER_SET } from "../python-sources.ts";
+import { DEFAULT_DRIVER_SET, QUANSHENG_UNOFFICIAL_DRIVER_SET, driverSetFromSearch } from "../python-sources.ts";
 import type { UiContext } from "../types/ui-context.js";
 import type { CatalogRadio, LoadedImage } from "../runtime-rpc.ts";
 import type { RadioMetadata } from "./channel-values.ts";
@@ -333,6 +333,12 @@ export function createRadioCatalog(ctx: UiContext) {
     if (!radio) {
       return;
     }
+    // The search box is disabled while a radio transfer runs; this covers a
+    // pick that reaches here anyway, from a list left open when it started.
+    if (ctx.serial.isCloneRunning()) {
+      hideRadioSearchResults();
+      return;
+    }
     commitSelectedRadio(radio);
     trackRadioSelected(radio, "search");
     log.logDebug(
@@ -343,15 +349,20 @@ export function createRadioCatalog(ctx: UiContext) {
 
   // Shared side effects after the selected radio changes.
   function reloadForSelectedRadio() {
-    actions.updateSerialActionState();
     persistSelectedRadioCookie();
     ctx.table.clearInvalidHighlights();
-    ctx.settings.clearInvalid();
     // The session for the selection just committed. Reselecting the radio the
     // current session is for keeps that session (web/js/ui/radio-session.ts),
     // so one that has already loaded needs no new runtime calls and keeps the
     // user's edits, and one still loading will apply its result when it lands.
     const session = ctx.session.current();
+    // A loaded session keeps its settings panel as it is, red fields and all,
+    // so it keeps the invalid values those fields show (issue #348). Cleared
+    // before the serial actions repaint, which read them to block Save to radio.
+    if (!session?.loaded) {
+      ctx.settings.clearInvalid();
+    }
+    actions.updateSerialActionState();
     if (session?.loaded) {
       ctx.table.render();
       return;
@@ -415,21 +426,6 @@ export function createRadioCatalog(ctx: UiContext) {
     actions.updateSerialActionState();
   }
 
-  // Select the catalog entry for a driver without going through the search box
-  // (used when a loaded image identifies its own driver, in which case the
-  // session the load opened for that driver is adopted along with it).
-  function selectRadioByDriver(moduleName: string, className: string, adoptedSessionId = ""): boolean {
-    const target = state.radioCatalog.find(
-      (r) => r.module === moduleName && r.className === className,
-    );
-    if (!target) {
-      return false;
-    }
-    commitSelectedRadio(target, adoptedSessionId);
-    persistSelectedRadioCookie();
-    return true;
-  }
-
   // Preselect the radio a ?radio=<catalog key> link names, so a per-model page
   // (web/radios/, built by scripts/build-model-pages.ts) can hand its visitor
   // an app already pointed at the radio the page is about. The key is the
@@ -456,31 +452,43 @@ export function createRadioCatalog(ctx: UiContext) {
     return true;
   }
 
-  // Select the radio a loaded image identified, adopting the session the load
-  // opened for it so the image it holds is the one the editor works on.
-  function selectRadioByDetectedImage(
-    loaded: Pick<LoadedImage, "sessionId" | "module" | "className" | "vendor" | "model">,
-  ) {
-    const sessionId = String(loaded.sessionId || "");
-    if (selectRadioByDriver(loaded.module, loaded.className, sessionId)) {
-      trackRadioSelected(state.selectedRadio, "image");
-      return true;
+  // The catalog entry a loaded image names: its driver class, or else the
+  // vendor and model it records under the same module. Null when the catalog
+  // has neither. Selects nothing; adoptImageRadio does that.
+  function radioForImage(
+    loaded: Pick<LoadedImage, "module" | "className" | "vendor" | "model">,
+  ): CatalogRadio | null {
+    const byDriver = state.radioCatalog.find(
+      (r) => r.module === loaded.module && r.className === loaded.className,
+    );
+    if (byDriver) {
+      return byDriver;
     }
     const vendor = String(loaded.vendor || "");
     const model = String(loaded.model || "");
-    const fallback = state.radioCatalog.find(
+    return state.radioCatalog.find(
       (r) =>
         r.module === loaded.module
         && r.vendor === vendor
         && r.model === model,
-    );
-    if (!fallback) {
-      return false;
-    }
-    commitSelectedRadio(fallback, sessionId);
-    trackRadioSelected(fallback, "image");
+    ) || null;
+  }
+
+  // Select the radio a loaded image identified, adopting the session the load
+  // opened for it so the image it holds is the one the editor works on. This
+  // closes the previous radio's session, so an import calls it only once it
+  // holds everything the image's editor state needs.
+  function adoptImageRadio(radio: CatalogRadio, sessionId: string): void {
+    commitSelectedRadio(radio, sessionId);
+    trackRadioSelected(radio, "image");
     persistSelectedRadioCookie();
-    return true;
+  }
+
+  // The column schema of a runtime session by id, which need not be adopted
+  // yet: an image import reads its session's schema before selecting it.
+  async function fetchSessionMetadata(sessionId: string): Promise<RadioMetadata> {
+    const metadata = await requireRuntimeApi(state).getRadioMetadata({ sessionId });
+    return metadata || { headers: [], columns: {} };
   }
 
   // The column schema for a session's radio, or the empty schema for none.
@@ -488,12 +496,11 @@ export function createRadioCatalog(ctx: UiContext) {
     if (!session) {
       return { headers: [], columns: {} };
     }
-    const sessionId = await ctx.session.idOf(session);
-    const metadata = await requireRuntimeApi(state).getRadioMetadata({ sessionId });
-    return metadata || { headers: [], columns: {} };
+    return fetchSessionMetadata(await ctx.session.idOf(session));
   }
 
   function applyRadioMetadata(metadata: RadioMetadata): void {
+    const previous = state.radioMetadata;
     state.radioMetadata = metadata;
     state.currentHeaders = state.radioMetadata.headers?.length
       ? state.radioMetadata.headers
@@ -501,15 +508,10 @@ export function createRadioCatalog(ctx: UiContext) {
     // Channels can predate the radio: repeaters imported before one was
     // picked, or a codeplug edited under a different driver. Their Power
     // labels belong to whatever schema built them, and this driver's preflight
-    // rejects a label it does not publish, so drop those rather than let the
-    // user meet the error one upload later. Said out loud, because it edits
-    // rows the user can see.
-    const cleared = ctx.table.dropUnsupportedPowerValues();
-    if (cleared > 0) {
-      log.logDebug(
-        `RADIO POWER cleared on ${cleared} channel(s): the level they carried is not one this radio publishes.`,
-      );
-    }
+    // rejects a label it does not publish, so move those onto this radio's
+    // closest level rather than let the user meet the error one upload later.
+    // The previous schema is what says how many watts each label stood for.
+    void ctx.table.adoptPowerLevels(previous);
   }
 
   // Load the selected radio's CHIRP-derived column metadata from the Python
@@ -523,11 +525,42 @@ export function createRadioCatalog(ctx: UiContext) {
     applyRadioMetadata(metadata);
   }
 
+  // Re-read which memories a session still holds as undecodable, once an
+  // upload or a binary export from it has succeeded. A row written over one
+  // of them makes it decode, and the runtime stops protecting it
+  // (_apply_rows_to_radio_instance, web/python/webchirp_bridge/radio_memories.py),
+  // so the grid must stop drawing it locked and refusing to fill it. Only
+  // that list is taken from the session's schema: nothing else in it changed,
+  // and applying it whole would read the write as a change of radio
+  // (adoptPowerLevels resets the undo history). It is updated in place, so
+  // the grid keeps its elements, and the cell being edited its focus. A write
+  // never adds such a memory, so a schema that lists none asks nothing. As
+  // for the download's refresh, a session no longer current is left alone,
+  // and a failure only reaches the debug panel: the write itself succeeded.
+  async function refreshUnreadableChannels(session: RadioSessionHandle | null, operation: string): Promise<void> {
+    if (!ctx.session.isCurrent(session) || !state.radioMetadata.columns.Location?.unreadable?.length) {
+      return;
+    }
+    let metadata: RadioMetadata;
+    try {
+      metadata = await fetchRadioMetadata(session);
+    } catch (error) {
+      log.logDebug(`RADIO METADATA refresh after ${operation} failed: ${errorSummary(error)}`);
+      return;
+    }
+    const location = state.radioMetadata.columns.Location;
+    if (!ctx.session.isCurrent(session) || !location) {
+      return;
+    }
+    location.unreadable = metadata.columns.Location?.unreadable ?? [];
+    ctx.table.render();
+  }
+
   function bindEvents() {
-    // Keep switching links available even if catalog loading fails. Missing or
-    // empty parameters select CHIRP; any other set offers a return to the root.
-    const driverSet = new URLSearchParams(window.location?.search || "").get("drivers")
-      || DEFAULT_DRIVER_SET;
+    // Keep switching links available even if catalog loading fails. Read the
+    // set the way the runtime does, so a missing, empty or unknown parameter
+    // names CHIRP here too; the unofficial set offers a return to the root.
+    const driverSet = driverSetFromSearch(window.location?.search);
     dom.useQuanshengDriversEl.hidden = driverSet === QUANSHENG_UNOFFICIAL_DRIVER_SET;
     dom.useChirpDriversEl.hidden = driverSet === DEFAULT_DRIVER_SET;
     // Non-CHIRP driver sets carry the stronger hardware-risk warning.
@@ -591,7 +624,11 @@ export function createRadioCatalog(ctx: UiContext) {
     restoreSelectedRadioCookie,
     selectRadioByLinkParam,
     setRadioSelectPlaceholder,
-    selectRadioByDetectedImage,
+    radioForImage,
+    adoptImageRadio,
+    fetchSessionMetadata,
+    applyRadioMetadata,
     loadSelectedRadioMetadata,
+    refreshUnreadableChannels,
   };
 }

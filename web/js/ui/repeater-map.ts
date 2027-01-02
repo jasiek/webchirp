@@ -7,7 +7,7 @@ import { fillMapAttribution, renderStaticMap } from "./static-map-view.ts";
 import type { UiContext } from "../types/ui-context.js";
 
 // Static OSM context map for repeater channels (issue #57). Hovering a
-// Location cell whose channel name is a callsign asks api.codeplug.org where
+// Location cell whose channel name is a callsign asks api.webchirp.org where
 // that repeater is (web/js/callsign-lookup.ts) and draws the answer: a tooltip
 // on hover-capable (desktop) devices, a dismissable modal on tap for touch
 // devices. The map is non-interactive: tiles positioned so the repeater sits
@@ -288,6 +288,10 @@ export function createRepeaterMap(
       const button = (event.target as Element | null)?.closest?.(".channel-location-button");
       if (button && !button.contains(event.relatedTarget as Node | null)) {
         hoverButton = null;
+        // A map not drawn yet belongs to a cell the pointer has left: drawing
+        // it would cancel the hide below and leave it stuck over the grid.
+        // One already up is unaffected and keeps its grace period.
+        cancelPendingLookup();
         scheduleHideTooltip();
       }
     });

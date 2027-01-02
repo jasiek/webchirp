@@ -29,6 +29,7 @@
 // Older ones are deleted.
 
 import { errorFields } from "./error-details.ts";
+import { isServerOutageStatus } from "./http-errors.ts";
 
 // Every cache this module owns starts with this; the version is bumped when
 // the layout changes, and anything with the prefix but not in use is deleted.
@@ -162,15 +163,20 @@ function buildCacheName(buildHash: string): string {
   return `${BUILD_CACHE_PREFIX}${buildHash}`;
 }
 
-// The URL a page is cached under: its path, without the query a link or the
-// web manifest's start_url adds (the page reads that itself), and with a
-// directory resolved to its index.html the way the server resolves it.
-function pageKey(url: URL): string {
+// The URLs a page may be cached under, most likely first: its path, without
+// the query a link or the web manifest's start_url adds (the page reads that
+// itself), and with a directory resolved to its index.html the way the server
+// resolves it. An extensionless path is Cloudflare Pages' clean URL, which it
+// redirects /about.html to: it stands for about.html or about/index.html.
+function pageKeys(url: URL): string[] {
   const key = new URL(url.pathname, url.origin);
   if (key.pathname.endsWith("/")) {
-    key.pathname += "index.html";
+    return [`${key.href}index.html`];
   }
-  return key.href;
+  if (!key.pathname.slice(key.pathname.lastIndexOf("/")).includes(".")) {
+    return [`${key.href}.html`, `${key.href}/index.html`];
+  }
+  return [key.href];
 }
 
 // Read the offline section of asset-manifest.json (scripts/build-dist.ts) into
@@ -257,15 +263,6 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   });
 }
 
-// Whether an HTTP status says the server could not answer just now (a 5xx,
-// a request timeout, rate limiting) rather than giving an answer. A page or
-// renamable file that gets one is served from the cached build as if the
-// network had failed, so an outage at the host does not stop a cached app
-// from launching. Any other status -- a 404 for a file a deploy dropped, say
-// -- is the answer, and the cached copy is not resurrected over it.
-function isServerOutage(status: number): boolean {
-  return status >= 500 || status === 408 || status === 429;
-}
 
 /** What the worker knows about a request beyond the request itself. */
 export interface RespondOptions {
@@ -284,7 +281,7 @@ const PINNED_CDN_PATH = /^\/npm\/(?:@[^/]+\/)?[^/@]+@\d+\.\d+\.\d+(?:[-+][\w.]+)
 export interface OfflineCache {
   /**
    * The response for a request, or null when the worker should leave it to
-   * the browser (non-GET, other hosts, asset-manifest.json).
+   * the browser (non-GET, only-if-cached, other hosts, asset-manifest.json).
    */
   respond(request: Request, options?: RespondOptions): Promise<Response> | null;
   /**
@@ -512,9 +509,12 @@ export function createOfflineCache(env: OfflineEnv): OfflineCache {
   }
 
   // The network's answer within the timeout, or the cached copy under key
-  // when the network fails, times out or reports an outage (isServerOutage);
+  // when the network fails, times out or reports an outage (isServerOutageStatus);
   // with no cached copy, the network's answer however long it takes. Which
-  // one answered goes to record.
+  // one answered goes to record. An outage at the host therefore does not stop
+  // a cached app from launching, while any other status -- a 404 for a file a
+  // deploy dropped, say -- is the answer, and the cached copy is not
+  // resurrected over it.
   async function networkFirst(
     request: Request,
     key: string,
@@ -531,7 +531,7 @@ export function createOfflineCache(env: OfflineEnv): OfflineCache {
     }
     try {
       const response = await withTimeout(network, timeoutMs);
-      if (!isServerOutage(response.status)) {
+      if (!isServerOutageStatus(response.status)) {
         record("network");
         return response;
       }
@@ -588,8 +588,9 @@ export function createOfflineCache(env: OfflineEnv): OfflineCache {
       }
     };
     const { current } = await state();
-    const key = navigate ? pageKey(url) : url.href;
-    if (current?.mutableUrls.includes(key)) {
+    const keys = navigate ? pageKeys(url) : [url.href];
+    const key = keys.find((candidate) => current?.mutableUrls.includes(candidate));
+    if (current && key) {
       return networkFirst(request, key, current.buildHash, record);
     }
     if (!current || navigate) {
@@ -600,7 +601,11 @@ export function createOfflineCache(env: OfflineEnv): OfflineCache {
   }
 
   function respond(request: Request, { clientId, waitUntil }: RespondOptions = {}): Promise<Response> | null {
-    if (request.method !== "GET") {
+    // An only-if-cached request (DevTools rereading the page, for one) may
+    // only be answered by the HTTP cache. Passed on through fetch() it fails
+    // whenever that cache has no copy, and the failure is logged as this
+    // worker's own uncaught error.
+    if (request.method !== "GET" || request.cache === "only-if-cached") {
       return null;
     }
     const url = new URL(request.url);

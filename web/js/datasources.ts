@@ -1,5 +1,5 @@
 import { withRequestTimeout } from "./request-timeout.ts";
-import { highestPowerOption } from "./row-power.ts";
+import { highestPowerOption, powerAtMost } from "./row-power.ts";
 import type { RowBuilderHooks } from "./row-power.ts";
 import type { ChannelRow } from "./ui/channel-values.ts";
 import type { City } from "./ui/query-fields.ts";
@@ -66,18 +66,27 @@ const GMRS_CHANNELS = [
   { name: "GMRS 21R", frequency: "462.70000", duplex: "+", offset: "5.000000", bandwidthKhz: 25, powerTier: "high" },
   { name: "GMRS 22R", frequency: "462.72500", duplex: "+", offset: "5.000000", bandwidthKhz: 25, powerTier: "high" },
 ];
+// 47 CFR 95.2763 and 95.2773: the three 151 MHz channels are narrowband
+// (11.25 kHz), the two 154 MHz ones may be wideband (20 kHz).
+const MURS_CHANNELS = [
+  { name: "MURS 1", frequency: "151.82000", bandwidthKhz: 11.25 },
+  { name: "MURS 2", frequency: "151.88000", bandwidthKhz: 11.25 },
+  { name: "MURS 3", frequency: "151.94000", bandwidthKhz: 11.25 },
+  { name: "MURS 4", frequency: "154.57000", bandwidthKhz: 20 },
+  { name: "MURS 5", frequency: "154.60000", bandwidthKhz: 20 },
+];
 
 // Base URL of the API that fronts przemienniki.net, repeaterbook.com and IRTS.
 // The first two upstreams don't send browser CORS headers, so their query
-// features depend on a proxy that adds them. api.codeplug.org restricts its
-// CORS allowlist to this app's own production origins -- https://codeplug.org
-// and https://webchirp.org, exact-match and https-only -- so forks hosted
-// elsewhere can point
+// features depend on a proxy that adds them. api.webchirp.org restricts its
+// CORS allowlist to this app's own origins -- https://codeplug.org,
+// https://webchirp.org, and localhost or 127.0.0.1 on any port for npm run
+// dev -- so forks hosted elsewhere can point
 // this at their own proxy or leave it blank to disable those two sources. IRTS
 // remains available through the default API when the override is blank.
 // Overridable per-deployment via a <meta name="webchirp-repeater-api-base">
 // tag (see index.html and buildRepeaterEndpoints).
-const DEFAULT_REPEATER_API_BASE = "https://api.codeplug.org";
+const DEFAULT_REPEATER_API_BASE = "https://api.webchirp.org";
 
 // Derive the remote-directory endpoint URLs from an API base. A blank base
 // disables the two proxy-dependent directories, but IRTS remains on the
@@ -118,7 +127,7 @@ function buildRepeaterEndpoints(apiBase: string = DEFAULT_REPEATER_API_BASE): Re
       metaUrl: `${irtsBase}/irts/meta`,
     },
     // The gazetteer behind the Place name autocomplete. It follows the IRTS
-    // rule rather than the proxy rule: it is a first-party api.codeplug.org
+    // rule rather than the proxy rule: it is a first-party api.webchirp.org
     // route and it is not a directory at all -- it only turns a place name into
     // the coordinate pair every source already filters by -- so a deployment
     // that blanks the base to switch off the two proxied directories keeps its
@@ -126,7 +135,7 @@ function buildRepeaterEndpoints(apiBase: string = DEFAULT_REPEATER_API_BASE): Re
     cities: `${irtsBase}/cities`,
     // Per-callsign position lookup for the channel grid's context map
     // (web/js/callsign-lookup.ts). Same rule as cities and IRTS: a first-party
-    // api.codeplug.org route rather than a proxied directory, so a deployment
+    // api.webchirp.org route rather than a proxied directory, so a deployment
     // that blanks the base to switch off przemienniki.net and RepeaterBook
     // keeps its maps.
     lookup: `${irtsBase}/lookup`,
@@ -158,15 +167,22 @@ const CITY_SUGGEST_TIMEOUT_MS = 4000;
 // sent; this is the ceiling the drop-down is sized for, not a request.
 const CITY_SUGGEST_MAX = 20;
 
-// Look up place names matching `query` in the api.codeplug.org gazetteer.
+// Look up place names matching `query` in the api.webchirp.org gazetteer.
 // `near` is an optional { latitude, longitude } proximity hint; the endpoint
 // takes lat and lon together or not at all, so a half-known position is sent
-// as no hint. Results are normalized to this app's { latitude, longitude }
-// shape, and an entry without a usable coordinate pair is dropped.
+// as no hint. `countries` restricts the answer to those two-letter codes: a
+// filter, not a ranking nudge, so nothing outside them comes back. The
+// endpoint refuses the whole request over one malformed code, so anything that
+// is not two letters is left out, and a list left empty restricts nothing.
+// Results are normalized to this app's { latitude, longitude } shape, and an
+// entry without a usable coordinate pair is dropped.
 export async function fetchCitySuggestions(
   citiesUrl: string,
   query: string,
-  near: { latitude?: number; longitude?: number } | null = null,
+  { near = null, countries = [] }: {
+    near?: { latitude?: number; longitude?: number } | null;
+    countries?: readonly string[];
+  } = {},
 ) {
   const text = String(query ?? "").trim();
   if (!citiesUrl || text.length === 0) {
@@ -179,6 +195,15 @@ export async function fetchCitySuggestions(
   if (Number.isFinite(latitude) && Number.isFinite(longitude)) {
     url.searchParams.set("lat", String(latitude));
     url.searchParams.set("lon", String(longitude));
+  }
+  // Sorted and deduplicated so one set of countries is one URL, whatever
+  // order the form listed them in.
+  const codes = Array.from(new Set(countries
+    .map((code) => String(code ?? "").trim().toUpperCase())
+    .filter((code) => /^[A-Z]{2}$/.test(code))))
+    .sort();
+  if (codes.length > 0) {
+    url.searchParams.set("countries", codes.join(","));
   }
   // The body is read inside the deadline for the same reason every other
   // directory request reads it there: fetch() resolves on headers alone.
@@ -274,7 +299,7 @@ export function parsePrzemiennikiMetaJson(jsonText: string): {
   };
 }
 
-export function buildPmr446Rows({ createBlankRow, setRowValue, findEnumOption }: RowBuilderHooks): ChannelRow[] {
+export function buildPmr446Rows({ createBlankRow, setRowValue, findEnumOption, powerOptions }: RowBuilderHooks): ChannelRow[] {
   return PMR446_FREQUENCIES_MHZ.map((frequency, idx) => {
     const row = createBlankRow();
     setRowValue(row, "Name", `PMR ${idx + 1}`);
@@ -287,7 +312,7 @@ export function buildPmr446Rows({ createBlankRow, setRowValue, findEnumOption }:
     if (modeValue) {
       setRowValue(row, "Mode", modeValue);
     }
-    const powerValue = findEnumOption("Power", ["0.5W", "500mW", "Low"], false);
+    const powerValue = powerAtMost({ powerOptions, findEnumOption }, 0.5);
     if (powerValue) {
       setRowValue(row, "Power", powerValue);
     }
@@ -295,7 +320,7 @@ export function buildPmr446Rows({ createBlankRow, setRowValue, findEnumOption }:
   });
 }
 
-export function buildFrsRows({ createBlankRow, setRowValue, findEnumOption }: RowBuilderHooks): ChannelRow[] {
+export function buildFrsRows({ createBlankRow, setRowValue, findEnumOption, powerOptions }: RowBuilderHooks): ChannelRow[] {
   return FRS_FREQUENCIES_MHZ.map((frequency, idx) => {
     const row = createBlankRow();
     setRowValue(row, "Name", `FRS ${idx + 1}`);
@@ -308,7 +333,7 @@ export function buildFrsRows({ createBlankRow, setRowValue, findEnumOption }: Ro
     if (modeValue) {
       setRowValue(row, "Mode", modeValue);
     }
-    const powerValue = findEnumOption("Power", ["0.5W", "500mW", "Low"], false);
+    const powerValue = powerAtMost({ powerOptions, findEnumOption }, 0.5);
     if (powerValue) {
       setRowValue(row, "Power", powerValue);
     }
@@ -323,14 +348,19 @@ function findBandwidthMode(findEnumOption: RowBuilderHooks["findEnumOption"], ba
   return findEnumOption("Mode", ["FM", "Wide", "WFM"], true);
 }
 
-function findPowerTier(findEnumOption: RowBuilderHooks["findEnumOption"], powerTier: string): string {
+// The low tier is held to 0.5 W, the limit on GMRS 8-14 (47 CFR 95.1767); the
+// 5 W limit on GMRS 1-7 is not told apart, as the preset never has.
+function findPowerTier(
+  hooks: Pick<RowBuilderHooks, "findEnumOption" | "powerOptions">,
+  powerTier: string,
+): string {
   if (powerTier === "high") {
-    return highestPowerOption(findEnumOption);
+    return highestPowerOption(hooks.findEnumOption);
   }
-  return findEnumOption("Power", ["Low", "0.5W", "500mW", "2W", "2.0W", "5W", "5.0W"], true);
+  return powerAtMost(hooks, 0.5);
 }
 
-export function buildGmrsRows({ createBlankRow, setRowValue, findEnumOption }: RowBuilderHooks): ChannelRow[] {
+export function buildGmrsRows({ createBlankRow, setRowValue, findEnumOption, powerOptions }: RowBuilderHooks): ChannelRow[] {
   return GMRS_CHANNELS.map((channel) => {
     const row = createBlankRow();
     setRowValue(row, "Name", channel.name);
@@ -343,7 +373,31 @@ export function buildGmrsRows({ createBlankRow, setRowValue, findEnumOption }: R
     if (modeValue) {
       setRowValue(row, "Mode", modeValue);
     }
-    const powerValue = findPowerTier(findEnumOption, channel.powerTier);
+    const powerValue = findPowerTier({ findEnumOption, powerOptions }, channel.powerTier);
+    if (powerValue) {
+      setRowValue(row, "Power", powerValue);
+    }
+    return row;
+  });
+}
+
+// The five US MURS simplex channels. MURS allows 2 W at most (47 CFR 95.2767),
+// so a channel gets the strongest level within 2 W, or the radio's weakest
+// when every level is stronger (powerAtMost).
+export function buildMursRows({ createBlankRow, setRowValue, findEnumOption, powerOptions }: RowBuilderHooks): ChannelRow[] {
+  return MURS_CHANNELS.map((channel) => {
+    const row = createBlankRow();
+    setRowValue(row, "Name", channel.name);
+    setRowValue(row, "Frequency", channel.frequency);
+    setRowValue(row, "Duplex", "");
+    setRowValue(row, "Offset", "0.000000");
+    setRowValue(row, "Tone", "");
+    setRowValue(row, "CrossMode", "Tone->Tone");
+    const modeValue = findBandwidthMode(findEnumOption, channel.bandwidthKhz);
+    if (modeValue) {
+      setRowValue(row, "Mode", modeValue);
+    }
+    const powerValue = powerAtMost({ powerOptions, findEnumOption }, 2);
     if (powerValue) {
       setRowValue(row, "Power", powerValue);
     }

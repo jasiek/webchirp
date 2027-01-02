@@ -250,13 +250,16 @@ export function createChannelExtra(ctx: UiContext) {
     const values: Record<string, unknown> = {};
     let invalid = 0;
     for (const entry of fieldControls) {
+      // Skipped before it is read: a read-only field is never written, and
+      // the driver may report it unset or outside its own bounds, which must
+      // not hold back the fields the user can change.
+      if (entry.field.mutable === false) {
+        continue;
+      }
       const { value, error } = readSettingControl(entry.field, entry.control);
       entry.setError(error);
       if (error) {
         invalid += 1;
-        continue;
-      }
-      if (entry.field.mutable === false) {
         continue;
       }
       // Compared as text so a number input handing back 3 for an initial "3"
@@ -280,6 +283,7 @@ export function createChannelExtra(ctx: UiContext) {
       log.setStatus(`No extra settings were changed for channel ${location || "?"}.`);
       return;
     }
+    ctx.table.recordUndoStep(`Edit the extra settings of channel ${location || "?"}`);
     setRowExtras(row, values);
     // The driver judges a channel with its extras, so a check in flight for
     // this row answers for one that no longer exists.

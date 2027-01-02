@@ -1,4 +1,4 @@
-// RXF is the XML dialect przemienniki.net publishes and api.codeplug.org
+// RXF is the XML dialect przemienniki.net publishes and api.webchirp.org
 // re-serves for every directory it fronts. This is its one parser:
 // parseRxfRecords reads a response into RepeaterRecords
 // (web/js/repeater-record.ts) for both readers, the bulk directory query
@@ -88,7 +88,7 @@ export interface RxfEntry {
   longitude?: number;
 }
 
-/** Whose side an RXF feed names rx/tx from (FINDINGS.md **rxf-perspective-governs-ctcss-not-just-qrg**). */
+/** Whose side an RXF feed names rx/tx from: it governs the tones as well as the frequencies. */
 export type RxfPerspective = "radio" | "repeater";
 
 // Read one <repeater> element's fields.
@@ -224,12 +224,19 @@ export interface RxfRecords {
   records: RepeaterRecord[];
   /** Entries with no usable frequency, reported as "frequency" skips. */
   unusable: SkippedRepeater[];
+  /**
+   * Where each unusable entry stands, by parseRxfLocation's rule, or null: a
+   * body fetched for one radius can then be cut down to a smaller one, skips
+   * included. Kept beside the skips rather than on them, so a skip reads the
+   * same as every other source's.
+   */
+  unusablePositions: Map<SkippedRepeater, { latitude: number; longitude: number } | null>;
 }
 
 // The RXF parser: one response body into RepeaterRecords. `source` is the
 // adapter id the records are stamped with. A bulk directory answer must say
 // whose side its rx/tx are named from, so a missing or unknown <perspective>
-// fails the query (FINDINGS.md **irts-api-mostly-matches-the-shared-rxf-contract**);
+// fails the query;
 // the per-callsign lookup passes `defaultPerspective`, because the hover map
 // compares a row against both frequencies and so does not depend on it.
 export function parseRxfRecords(
@@ -250,14 +257,17 @@ export function parseRxfRecords(
   }
   const records: RepeaterRecord[] = [];
   const unusable: SkippedRepeater[] = [];
+  const unusablePositions: RxfRecords["unusablePositions"] = new Map();
   for (const repeaterEl of Array.from(xmlDoc.querySelectorAll("repeaters > repeater"))) {
     const entry = readRxfEntry(repeaterEl);
     const record = rxfEntryToRecord(entry, { perspective, source });
     if (record) {
       records.push(record);
     } else {
-      unusable.push({ repeater: String(entry.qra || "").trim(), reason: "frequency" });
+      const skip: SkippedRepeater = { repeater: String(entry.qra || "").trim(), reason: "frequency" };
+      unusable.push(skip);
+      unusablePositions.set(skip, usablePosition(entry.latitude, entry.longitude));
     }
   }
-  return { perspective, records, unusable };
+  return { perspective, records, unusable, unusablePositions };
 }

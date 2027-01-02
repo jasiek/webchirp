@@ -25,7 +25,7 @@ function identitiesFor(radio: CatalogRadio): RadioIdentity[] {
 }
 
 function matchesIdentity(radio: CatalogRadio, vendor: string, model: string, variant: string | null): boolean {
-  return identitiesFor(radio).some((identity) => {
+  const directMatch = identitiesFor(radio).some((identity) => {
     if (String(identity.vendor || "") !== vendor || String(identity.model || "") !== model) {
       return false;
     }
@@ -33,6 +33,19 @@ function matchesIdentity(radio: CatalogRadio, vendor: string, model: string, var
     // recorded variant must match exactly — that is what separates
     // uvk5_egzumer.UVK5RadioEgzumer ("egzumer") from the plain uvk5 drivers.
     return variant === null || String(identity.variant || "") === variant;
+  });
+  if (directMatch) {
+    return true;
+  }
+  // CHIRP's @directory.model_compat populates directory.MODEL_COMPAT only once
+  // a driver is imported, so the catalog records those former identities here.
+  // A 2-tuple @model_compat(vendor, model) omits variant and matches any; a
+  // 3-tuple records variant and matches that variant alone.
+  return (radio.compat || []).some((entry) => {
+    if (String(entry.vendor || "") !== vendor || String(entry.model || "") !== model) {
+      return false;
+    }
+    return entry.variant === undefined || variant === String(entry.variant);
   });
 }
 

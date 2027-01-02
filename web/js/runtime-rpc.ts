@@ -28,6 +28,7 @@ import {
   QUANSHENG_UNOFFICIAL_DRIVER_SET,
   seedPyodideRuntime,
 } from "./python-sources.ts";
+import { sortRadioCatalog } from "./radio-catalog-order.ts";
 import type { RuntimeInfo } from "./python-sources.ts";
 import type { RpcMethodName, RpcParams } from "./rpc-dispatch.ts";
 import type { SerialRpcHandler, SerialRpcMessage } from "./serial-globals.ts";
@@ -54,8 +55,12 @@ export interface CatalogRadio {
   isLiveRadio?: boolean;
   /** Separates drivers that share vendor and model. */
   variant?: string;
+  /** The firmware release a bundled unofficial driver was published with. */
+  releaseLabel?: string;
   /** Rebadges of the same radio, searchable by their own names. */
   aliases?: {vendor: string, model: string, variant?: string}[];
+  /** Former vendor/model names from CHIRP @model_compat, for opening older images. */
+  compat?: {vendor: string, model: string, variant?: string}[];
 }
 
 /** A payload naming the radio session a call is for. */
@@ -159,6 +164,12 @@ export interface RowEdit {
   column: string;
   value: string;
   allowReadOnly?: boolean;
+  /**
+   * A Power carried over from another radio's schema, as the watts it stood
+   * for: stored as this radio's closest level instead of being refused
+   * (adoptPowerLevels in web/js/ui/channel-table.ts).
+   */
+  closestPower?: boolean;
 }
 
 /** One row to check: the row as stored, and the edits to apply to it in order. */
@@ -202,6 +213,12 @@ export interface ParsedCsv {
   headers: string[];
   rows: ChannelRow[];
   errors: string[];
+  /**
+   * How many channels' power was moved to the selected radio's closest level
+   * (_closest_power_label in web/python/webchirp_bridge/power_levels.py); 0,
+   * or absent, with no radio selected.
+   */
+  powerAdjusted?: number;
 }
 
 /** A codeplug read out of a radio instance (_read_radio_payload). */
@@ -267,6 +284,8 @@ export interface SessionDescription {
   hasBackingImage: boolean;
   imageSize: number;
   unreadableChannels: number[];
+  /** Channels the image held that the driver will not erase. */
+  undeletableChannels: number[];
 }
 
 /** read_image_metadata_base64: the identity an image's trailer records. */
@@ -406,15 +425,6 @@ async function ensureAllDriverModules() {
   return allDriverModulesPromise;
 }
 
-// A copy of the catalog in vendor-then-model order, as the pickers list it.
-function sortRadioCatalog(radios: CatalogRadio[]): CatalogRadio[] {
-  return radios.slice().sort((a, b) => {
-    const av = `${a.vendor} ${a.model}`;
-    const bv = `${b.vendor} ${b.model}`;
-    return av.localeCompare(bv);
-  });
-}
-
 // Prefer a prebuilt static catalog so dropdowns can populate without booting
 // Pyodide or importing every driver. Returns null if it is missing/unusable
 // or was generated from a different CHIRP revision than this runtime, so
@@ -461,13 +471,9 @@ async function loadRadioCatalogFromSources(): Promise<CatalogRadio[]> {
   const modules = await listDriverModules(pythonSource);
 
   await ensurePyodide();
-  const allRadios = await rpc<CatalogRadio[]>("list_registered_radios", { module_short_names: modules });
-
-  allRadios.sort((a, b) => {
-    const av = `${a.vendor}\u0000${a.model}`;
-    const bv = `${b.vendor}\u0000${b.model}`;
-    return av.localeCompare(bv);
-  });
+  const allRadios = sortRadioCatalog(
+    await rpc<CatalogRadio[]>("list_registered_radios", { module_short_names: modules }),
+  );
 
   radioCatalogCache = allRadios;
   radioCatalogSource = "sources";
@@ -616,11 +622,14 @@ async function handleGetDefaultSchema(): Promise<RadioMetadata> {
 }
 
 /**
+ * @param payload.sessionId The radio the rows are imported into, whose power
+ *   levels they take; empty with no radio selected.
  * @returns The rows and headers parse_csv found.
  */
-async function handleParseCsv(payload: { csvText?: string } = {}): Promise<ParsedCsv> {
-  await requirePyodide();
-  return rpc<ParsedCsv>("parse_csv", { csv_text: String(payload.csvText ?? "") });
+async function handleParseCsv(payload: { csvText?: string; sessionId?: string } = {}): Promise<ParsedCsv> {
+  return optionalSessionRpc<ParsedCsv>(payload.sessionId, "parse_csv", {
+    csv_text: String(payload.csvText ?? ""),
+  });
 }
 
 // Open a radio session for a catalog entry: import its driver (which, under

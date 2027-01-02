@@ -9,6 +9,7 @@
 // rather than at each call site.
 
 import { errorDetails, errorFields } from "./error-details.ts";
+import type { SettingIssue } from "./runtime-rpc.ts";
 
 /**
  * One exception the failed call was chained from (`__cause__`/`__context__`),
@@ -17,8 +18,15 @@ import { errorDetails, errorFields } from "./error-details.ts";
 export interface PythonCause {
   /** The exception's class name. */
   type: string;
+  /** The module that defines the class. */
+  module: string;
   /** `str(exc)`. */
   message: string;
+  /**
+   * Whether the exception above was raised from this one (`raise ... from`),
+   * rather than merely while handling it.
+   */
+  explicit: boolean;
 }
 
 /**
@@ -28,6 +36,16 @@ export interface PythonCause {
 export interface JsCause {
   name: string;
   message: string;
+}
+
+/**
+ * Where a Python exception was raised: the module and function of the
+ * innermost frame of its traceback (`_raise_origin`,
+ * web/python/webchirp_bridge/rpc.py). Empty strings when it had no frames.
+ */
+export interface PythonOrigin {
+  module: string;
+  function: string;
 }
 
 /**
@@ -48,7 +66,10 @@ export interface RpcErrorFields {
   /** The full formatted traceback. */
   traceback?: string;
   causes?: Partial<PythonCause>[];
+  origin?: Partial<PythonOrigin> | null;
   js?: Partial<JsCause> | null;
+  /** What a runtime error carries for the browser beyond its message. */
+  details?: Record<string, unknown> | null;
 }
 
 // A Python exception that crossed rpc_dispatch, as a JS Error. name is the
@@ -56,17 +77,21 @@ export interface RpcErrorFields {
 // trace reads "RadioError: Radio did not respond"; message is str(exc) alone,
 // the sentence a user can be shown. The rest is what the envelope carried:
 // pythonBases (every class above it, up to BaseException), pythonModule, the
-// full pythonTraceback the debug panel prints, pythonCauses ({type, message}
-// of each exception it was chained from, nearest first), jsCause ({name,
-// message} of the JS error behind a JsException, or null) and the rpcMethod
-// that failed.
+// full pythonTraceback the debug panel prints, pythonCauses ({type, module,
+// message, explicit} of each exception it was chained from, nearest first),
+// pythonOrigin ({module, function} that raised it), jsCause ({name, message}
+// of the JS error behind a JsException, or null), pythonDetails (the data a
+// runtime error carries for the browser, such as the settings a
+// SettingsRefusedError names, or null) and the rpcMethod that failed.
 export class RuntimeCallError extends Error {
   pythonType: string;
   pythonBases: readonly string[];
   pythonModule: string;
   pythonTraceback: string;
   pythonCauses: readonly Readonly<PythonCause>[];
+  pythonOrigin: Readonly<PythonOrigin>;
   jsCause: Readonly<JsCause> | null;
+  pythonDetails: Readonly<Record<string, unknown>> | null;
   rpcMethod: string;
 
   /**
@@ -82,10 +107,19 @@ export class RuntimeCallError extends Error {
     this.pythonTraceback = String(envelope.traceback || "");
     this.pythonCauses = Object.freeze((envelope.causes || []).map((cause) => Object.freeze({
       type: String(cause?.type || ""),
+      module: String(cause?.module || ""),
       message: String(cause?.message || ""),
+      explicit: cause?.explicit === true,
     })));
+    this.pythonOrigin = Object.freeze({
+      module: String(envelope.origin?.module || ""),
+      function: String(envelope.origin?.function || ""),
+    });
     this.jsCause = envelope.js
       ? Object.freeze({ name: String(envelope.js.name || ""), message: String(envelope.js.message || "") })
+      : null;
+    this.pythonDetails = envelope.details && typeof envelope.details === "object"
+      ? Object.freeze({ ...envelope.details })
       : null;
     this.rpcMethod = String(method || "");
   }
@@ -137,6 +171,32 @@ export function jsErrorName(error: unknown): string {
 // web/js/sentry.ts). A subclass of RuntimePreconditionError is one too.
 export function isUserPreconditionFailure(error: unknown): error is RuntimeCallError {
   return isPythonError(error, "RuntimePreconditionError");
+}
+
+// The settings a failed export or upload says the radio refused: the issues a
+// SettingsRefusedError (web/python/webchirp_bridge/runtime_errors.py) sends as
+// details.issues, in the shape the upload preflight reports, so the Settings
+// panel can mark them. None for any other failure. The details are JSON from
+// Python, so each field is checked rather than trusted.
+export function refusedSettingIssues(error: unknown): SettingIssue[] {
+  if (!isPythonError(error, "SettingsRefusedError")) {
+    return [];
+  }
+  const issues = error.pythonDetails?.issues;
+  if (!Array.isArray(issues)) {
+    return [];
+  }
+  return issues.flatMap((issue: unknown) => {
+    if (!issue || typeof issue !== "object") {
+      return [];
+    }
+    const { path, valueIndex, message } = issue as { path?: unknown; valueIndex?: unknown; message?: unknown };
+    return [{
+      path: Array.isArray(path) ? path.map(String) : [],
+      valueIndex: Number(valueIndex) || 0,
+      message: String(message ?? ""),
+    }];
+  });
 }
 
 // The sentence to show a user for a failure -- "No cached radio image for this

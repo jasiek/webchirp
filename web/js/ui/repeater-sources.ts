@@ -19,7 +19,9 @@ import {
   squaresForRadius,
 } from "../rsgb.ts";
 import { parseRxfRecords, rxfPreferredModes } from "../rxf.ts";
+import type { RxfRecords } from "../rxf.ts";
 import { withRequestTimeout } from "../request-timeout.ts";
+import { TURNSTILE_TOKEN_HEADER } from "../turnstile.ts";
 import { countryDisplayName, flagEmojiFromCountryCode, rememberBounded } from "./format.ts";
 import { trackEvent } from "./analytics.ts";
 import type { RepeaterEndpoints } from "../datasources.ts";
@@ -106,12 +108,15 @@ export interface QueryRequirement {
 export type FieldConfig =
   | { kind: "city"; key: string; label: string; placeholder: string }
   | { kind: "position"; locatorPlaceholder: string }
+  | { kind: "turnstile"; key: string; siteKey: string }
   | {
     kind: "select" | "fixed" | "checkboxGroup" | "checkbox" | "number";
     key: string;
     label: string;
     optionsKey?: string;
     options?: FieldOption[];
+    /** Shares the previous field's row, after its control, instead of taking its own. */
+    sameRow?: boolean;
     [option: string]: unknown;
   };
 
@@ -119,6 +124,12 @@ export type FieldConfig =
 type ToolbarButtonName = { [K in keyof UiDom]: UiDom[K] extends HTMLButtonElement ? K : never }[keyof UiDom];
 
 /** A repeater directory the query modal can search. */
+/** A link crediting a directory for its data. */
+export interface SourceAttribution {
+  text: string;
+  url: string;
+}
+
 export interface RepeaterSource {
   key: string;
   /** The toolbar button that opens this source's modal. */
@@ -130,12 +141,28 @@ export interface RepeaterSource {
   label: string;
   actionLabel: string;
   insertLabel: string;
+  /** The credit the directory asks for, shown beside the modal's buttons. */
+  attribution?: SourceAttribution;
   fields: FieldConfig[];
   /** The filter dictionaries, by optionsKey; null when every option is static. */
   loadOptions: (() => Promise<Record<string, FieldOption[]>>) | null;
   previewQuery: (values: QueryValues) => Promise<PreviewSummary | null>;
-  runQuery: (values: QueryValues) => Promise<void>;
+  /**
+   * Fetch and insert what the values select. Inserts nothing once `signal`
+   * aborts: the modal shell aborts it when the user closes the modal on the
+   * query, and the answer must not land after that.
+   */
+  runQuery: (values: QueryValues, signal: AbortSignal) => Promise<void>;
+  /**
+   * What would answer Query API for these values now: "cached" a preview
+   * already fetched, "pending" one still in flight, "request" a request of the
+   * import's own. Absent for a directory whose import always asks.
+   */
+  importCoverage?: (values: QueryValues) => ImportCoverage;
 }
+
+/** See RepeaterSource.importCoverage. */
+export type ImportCoverage = "cached" | "pending" | "request";
 
 /**
  * Why a directory is being asked: "preview" feeds the map while the form is
@@ -175,9 +202,11 @@ export interface RepeaterDirectoryAdapter extends Omit<RepeaterSource, "key" | "
   /**
    * Fetch what the form describes and read it into records. Null means there
    * is nothing to ask the directory for, and the adapter has said why.
-   * Throws RepeaterInputError for a form the user can fix.
+   * Throws RepeaterInputError for a form the user can fix. `signal` aborts
+   * the requests an import is waiting on, once the user has closed the modal
+   * on it.
    */
-  query: (values: QueryValues, purpose: QueryPurpose) => Promise<DirectoryAnswer | null>;
+  query: (values: QueryValues, purpose: QueryPurpose, signal?: AbortSignal) => Promise<DirectoryAnswer | null>;
 }
 
 // What a source says when the form has not narrowed the search enough to run
@@ -190,30 +219,57 @@ export const POSITION_REQUIRED_MESSAGE =
   "Set a location first: use the \u{1F6F0}\u{FE0F} button or type a latitude and longitude.";
 export const COUNTRY_OR_POSITION_REQUIRED_MESSAGE =
   "Choose a country or set a location: an unfiltered search downloads the whole directory.";
+export const RANGE_OR_COUNTRY_REQUIRED_MESSAGE =
+  "Set a range or choose a country: a location without a range downloads the whole directory.";
 
 // The first filter requirement the form has not met, as the sentence to show
 // for it, or "" when the query can run. Each requirement names the keys that
 // satisfy it together -- any one of them holding a value is enough -- because
 // the rule is not "fill in this field" but "narrow the search somehow".
-//
-// Any value counts, since every key this is used with is either a non-empty
-// string or a parsed position object; a filter whose unset state were the
-// number 0 would need its own test.
 export function unmetRequirement(
   source: Pick<RepeaterSource, "requires"> | null | undefined,
   values: Partial<QueryValues> | null | undefined,
 ): string {
   for (const requirement of source?.requires || []) {
-    if (!requirement.keys.some((key) => Boolean(values?.[key]))) {
+    if (!requirement.keys.some((key) => holdsFilter(values?.[key]))) {
       return requirement.message;
     }
   }
   return "";
 }
 
+// Whether a form value narrows the search. A parsed position does when it is
+// there at all. A string does when anything is left of it trimmed, as that is
+// all the query URL sends. The one number filter is a distance, which a blank
+// box reads as NaN and which bounds nothing unless it is positive.
+function holdsFilter(value: unknown): boolean {
+  if (typeof value === "number") {
+    return Number.isFinite(value) && value > 0;
+  }
+  if (typeof value === "string") {
+    return value.trim().length > 0;
+  }
+  return Boolean(value);
+}
+
+/** Deployment settings the directories are built from. */
+export interface RepeaterSourceOptions {
+  endpoints: RepeaterEndpoints;
+  /**
+   * The Cloudflare Turnstile site key the RepeaterBook query is checked with
+   * (web/js/turnstile.ts); blank or absent leaves the check off.
+   */
+  turnstileSiteKey?: string;
+  /**
+   * The dev server's stand-in for a Turnstile token (web/js/turnstile.ts);
+   * when set, it replaces the check.
+   */
+  turnstileBypassToken?: string;
+}
+
 export function createRepeaterSources(
   ctx: UiContext,
-  { endpoints }: { endpoints: RepeaterEndpoints },
+  options: RepeaterSourceOptions,
 ): RepeaterSource[] {
   const { log } = ctx;
 
@@ -333,14 +389,17 @@ export function createRepeaterSources(
         const answer = await query(values, "preview");
         return answer ? summarizePreview(answer, values.position, radiusKm) : { points: [] };
       },
-      runQuery: async (values) => {
-        const answer = await query(values, "import");
-        if (!answer) {
+      runQuery: async (values, signal) => {
+        const answer = await query(values, "import", signal);
+        if (!answer || signal.aborted) {
           return;
         }
         const built = await ctx.table.buildRows((hooks) => buildRepeaterRows(answer.records, hooks, {
           preferredModes: answer.preferredModes,
         }));
+        if (signal.aborted) {
+          return;
+        }
         const skipped = [...answer.unusable, ...built.skipped];
         // Repeaters the radio cannot express are dropped rather than written
         // as something they are not; a shorter list than the match count needs
@@ -357,7 +416,7 @@ export function createRepeaterSources(
     };
   }
 
-  return createRepeaterAdapters(ctx, { endpoints }).map(sourceFromAdapter);
+  return createRepeaterAdapters(ctx, options).map(sourceFromAdapter);
 }
 
 // The registered repeater directories, in toolbar order. Separate from
@@ -365,7 +424,7 @@ export function createRepeaterSources(
 // invariants on its own (tests/channels/repeater-adapters.mjs).
 export function createRepeaterAdapters(
   ctx: UiContext,
-  { endpoints }: { endpoints: RepeaterEndpoints },
+  { endpoints, turnstileSiteKey = "", turnstileBypassToken = "" }: RepeaterSourceOptions,
 ): RepeaterDirectoryAdapter[] {
   const { log } = ctx;
 
@@ -373,8 +432,15 @@ export function createRepeaterAdapters(
   interface RemotePreviewBody {
     records: RepeaterRecord[];
     unusable: SkippedRepeater[];
+    unusablePositions: RxfRecords["unusablePositions"];
     /** The radius the request covered. */
     rangeKm: number;
+  }
+
+  /** A preview request not yet answered, which an import may wait for instead of asking again. */
+  interface RemotePreviewFlight {
+    rangeKm: number;
+    body: Promise<RemotePreviewBody>;
   }
 
   function countryOptions(codes: Iterable<string> | null | undefined): FieldOption[] {
@@ -410,6 +476,22 @@ export function createRepeaterAdapters(
     const key = new URL(url.toString());
     key.searchParams.delete("range");
     return key.toString();
+  }
+
+  // The key of the Turnstile field in a form that has one; its value is the
+  // function that hands out the next token.
+  const TURNSTILE_FIELD_KEY = "turnstile";
+
+  // The headers a directory request carries: a fresh Turnstile token when the
+  // source's form has the check, nothing otherwise. Awaited before the request
+  // deadline starts, because a token can wait on the user (see
+  // TURNSTILE_TOKEN_TIMEOUT_MS) and that is not the directory being slow.
+  async function turnstileHeaders(values: QueryValues): Promise<Record<string, string>> {
+    const nextToken = values[TURNSTILE_FIELD_KEY];
+    if (typeof nextToken !== "function") {
+      return {};
+    }
+    return { [TURNSTILE_TOKEN_HEADER]: String(await nextToken()) };
   }
 
   function normalized(values: Iterable<unknown> | null | undefined): string[] {
@@ -450,6 +532,9 @@ export function createRepeaterAdapters(
     insertLabel,
     toolbarButton,
     sourceEndpoints,
+    turnstileSiteKey = "",
+    turnstileBypassToken: bypassToken = "",
+    attribution,
   }: {
     key: string;
     label: string;
@@ -457,11 +542,27 @@ export function createRepeaterAdapters(
     insertLabel: string;
     toolbarButton: ToolbarButtonName;
     sourceEndpoints: { apiUrl: string; metaUrl: string } | null | undefined;
+    /** Puts a Turnstile check on the form when set. */
+    turnstileSiteKey?: string;
+    /** Sent in place of a Turnstile token when set, so the form has no check. */
+    turnstileBypassToken?: string;
+    attribution?: SourceAttribution;
   }): RepeaterDirectoryAdapter {
     // The preview below names its cache key "key", so the id is held apart.
     const adapterId = key;
     const apiUrl = sourceEndpoints?.apiUrl || "";
     const metaUrl = sourceEndpoints?.metaUrl || "";
+    const siteKey = bypassToken ? "" : turnstileSiteKey;
+
+    // What a directory request carries to get past the API's Turnstile check:
+    // the bypass token when there is one, otherwise a token from the form's
+    // widget, if it has one.
+    async function requestHeaders(values: QueryValues): Promise<Record<string, string>> {
+      if (bypassToken) {
+        return { Authorization: `Bearer ${bypassToken}` };
+      }
+      return turnstileHeaders(values);
+    }
 
     // The dictionary is fetched once and cached for the session; a failed
     // fetch clears the cache so the next open retries instead of staying
@@ -539,23 +640,109 @@ export function createRepeaterAdapters(
       if (cached && cached.rangeKm >= radiusKm * PREVIEW_RANGE_FACTOR) {
         return { records: cached.records, unusable: cached.unusable, preferredModes };
       }
+      // Registered before the first await, so the moment the shell has asked
+      // for this preview an import of the same search knows it is coming.
+      const flight: RemotePreviewFlight = {
+        // The radius this body actually covers, not the one asked for: a later,
+        // narrower search may reuse it, a wider one may not.
+        rangeKm: radiusKm * PREVIEW_RANGE_FACTOR,
+        body: fetchPreviewBody(url, values, radiusKm * PREVIEW_RANGE_FACTOR),
+      };
+      previewFlights.set(key, flight);
+      try {
+        const body = await flight.body;
+        // Cached before the flight is forgotten, so the search is never
+        // covered by neither.
+        rememberBounded(previewCache, key, body, PREVIEW_CACHE_LIMIT);
+        return { records: body.records, unusable: body.unusable, preferredModes };
+      } finally {
+        if (previewFlights.get(key) === flight) {
+          previewFlights.delete(key);
+        }
+      }
+    }
+
+    async function fetchPreviewBody(url: URL, values: QueryValues, rangeKm: number): Promise<RemotePreviewBody> {
+      const headers = await requestHeaders(values);
       const text = await withRequestTimeout(`${label} preview`, async (signal) => {
-        const response = await fetch(url.toString(), { signal });
+        const response = await fetch(url.toString(), { headers, signal });
         if (!response.ok) {
           throw new Error(`${actionLabel} preview failed: HTTP ${response.status}`);
         }
         return response.text();
       });
       const parsed = parseRxfRecords(text, { source: adapterId });
-      // The radius this body actually covers, not the one asked for: a later,
-      // narrower search may reuse it, a wider one may not.
-      const body = {
-        records: parsed.records,
-        unusable: parsed.unusable,
-        rangeKm: radiusKm * PREVIEW_RANGE_FACTOR,
+      return { records: parsed.records, unusable: parsed.unusable, unusablePositions: parsed.unusablePositions, rangeKm };
+    }
+
+    // Previews asked for and not yet answered, by the same key as the cache.
+    const previewFlights = new Map<string, RemotePreviewFlight>();
+
+    // These directories filter upstream and accept a country on its own, so
+    // a query with no position is a whole-country search rather than an
+    // unfilled form -- which is what the located dimension on repeater_import
+    // below measures. A query with neither is not a search at all: measured
+    // live, RepeaterBook answers one with its entire directory, 18.4 MB
+    // (see FINDINGS.md). Either filter clears the first requirement. A
+    // position bounds nothing without its range, though -- only the range
+    // does (FINDINGS.md again) -- so with no country the range is required
+    // too, or clearing the Range box is the unfiltered query by another route.
+    const requires: QueryRequirement[] = [
+      { keys: ["country", "position"], message: COUNTRY_OR_POSITION_REQUIRED_MESSAGE },
+      { keys: ["country", "radius"], message: RANGE_OR_COUNTRY_REQUIRED_MESSAGE },
+    ];
+
+    // The preview, fetched or on its way, that already holds everything Query
+    // API would get for these values: the same filters and position, over at
+    // least the radius. The map shows a preview before the button is pressed,
+    // so asking the directory again -- and, for RepeaterBook, waiting out a
+    // second bot check for it -- would only fetch what is already here.
+    function coveringPreview(values: QueryValues):
+      { cached: RemotePreviewBody } | { pending: Promise<RemotePreviewBody> } | null {
+      const radiusKm = Number(values.radius);
+      if (!values.position || !Number.isFinite(radiusKm) || radiusKm <= 0) {
+        return null;
+      }
+      const key = keyWithoutRange(buildQueryUrl(values, radiusKm));
+      const cached = previewCache.get(key);
+      if (cached && cached.rangeKm >= radiusKm) {
+        return { cached };
+      }
+      const flight = previewFlights.get(key);
+      return flight && flight.rangeKm >= radiusKm ? { pending: flight.body } : null;
+    }
+
+    // What the directory would have sent for exactly `radiusKm` around
+    // `position`, cut from a body fetched for more. The directory keeps a
+    // repeater by great-circle distance (haversine, as here; its 6371 km Earth
+    // and this one's 6371.0088 km differ by centimetres at these ranges), so a
+    // narrower search is a subset of a wider one. One with no position is
+    // kept, as the preview caption counts it among what Query API inserts.
+    function withinRadius(body: RemotePreviewBody, position: QueryPosition, radiusKm: number):
+      { records: RepeaterRecord[]; unusable: SkippedRepeater[] } {
+      const kept = (latitude: number | null, longitude: number | null) => latitude === null
+        || longitude === null
+        || haversineKm(position.latitude, position.longitude, latitude, longitude) <= radiusKm;
+      return {
+        records: body.records.filter((record) => kept(record.latitude, record.longitude)),
+        unusable: body.unusable.filter((entry) => {
+          const at = body.unusablePositions.get(entry) || null;
+          return kept(at?.latitude ?? null, at?.longitude ?? null);
+        }),
       };
-      rememberBounded(previewCache, key, body, PREVIEW_CACHE_LIMIT);
-      return { records: body.records, unusable: body.unusable, preferredModes };
+    }
+
+    // The covering preview's body, waiting for it if it is still on its way.
+    // A preview that fails leaves the import to ask for itself.
+    async function previewBodyFor(values: QueryValues): Promise<RemotePreviewBody | null> {
+      const covering = coveringPreview(values);
+      if (!covering) {
+        return null;
+      }
+      if ("cached" in covering) {
+        return covering.cached;
+      }
+      return covering.pending.catch(() => null);
     }
 
     return {
@@ -563,22 +750,18 @@ export function createRepeaterAdapters(
       logPrefix: actionLabel.toUpperCase(),
       toolbarButton,
       // Proxy-dependent sources have null endpoints when the configured base
-      // is blank. IRTS always receives its default api.codeplug.org endpoints.
+      // is blank. IRTS always receives its default api.webchirp.org endpoints.
       available: Boolean(apiUrl && metaUrl),
-      // These directories filter upstream and accept a country on its own, so
-      // a query with no position is a whole-country search rather than an
-      // unfilled form -- which is what the located dimension on repeater_import
-      // below measures. A query with neither is not a search at all: measured
-      // live, RepeaterBook answers one with its entire directory, 18.4 MB
-      // (see FINDINGS.md). Either filter clears the gate.
-      requires: [{
-        keys: ["country", "position"],
-        message: COUNTRY_OR_POSITION_REQUIRED_MESSAGE,
-      }],
+      requires,
+      importCoverage: (values) => {
+        const covering = coveringPreview(values);
+        return !covering ? "request" : "cached" in covering ? "cached" : "pending";
+      },
       title: `Query ${label}`,
       label,
       actionLabel,
       insertLabel,
+      attribution,
       fields: [
         { kind: "select", key: "country", label: "Country", placeholder: "Any country", optionsKey: "country" },
         // The same starting selection as RSGB: the two bands a handheld can
@@ -587,13 +770,16 @@ export function createRepeaterAdapters(
         { kind: "checkboxGroup", key: "bands", label: "Band", name: "band", optionsKey: "bands", defaults: ["2m", "70cm"] },
         { kind: "checkboxGroup", key: "modes", label: "Mode", name: "mode", optionsKey: "modes", defaults: ["fm"] },
         { kind: "checkbox", key: "only", label: "Only working", checked: true },
+        // A short number, so it shares the checkbox's row rather than taking
+        // one of its own.
+        { kind: "number", key: "radius", label: "Range (km)", min: 1, step: 1, value: 30, sameRow: true },
         // Above the coordinates because it is how most people know where they
         // are: picking a place fills latitude, longitude and the locator and
         // recentres the preview, so the two rows below read as the result of
         // this one rather than as something to fill in by hand.
         { kind: "city", key: "city", label: "Place name", placeholder: "e.g. Warszawa" },
         { kind: "position", locatorPlaceholder: "e.g. JO91GG" },
-        { kind: "number", key: "radius", label: "Range (km)", min: 1, step: 1, value: 30 },
+        ...(siteKey ? [{ kind: "turnstile" as const, key: TURNSTILE_FIELD_KEY, siteKey }] : []),
       ],
       loadOptions: () => {
         if (!optionsPromise) {
@@ -623,37 +809,45 @@ export function createRepeaterAdapters(
         }
         return optionsPromise;
       },
-      query: async (values, purpose) => {
+      query: async (values, purpose, signal) => {
         if (purpose === "preview") {
           return previewRemote(values);
         }
         // The query the Query API button runs: exactly the radius asked for.
         const country = String(values.country || "").trim().toLowerCase();
         // The backstop behind the modal's gate, and the one that matters most:
-        // a query with neither filter is answered in full, so reaching the
+        // a query no filter bounds is answered in full, so reaching the
         // network here costs the user an 18 MB download and a codeplug with
         // every repeater on the continent in it.
-        if (!country && !values.position) {
-          throw new RepeaterInputError(COUNTRY_OR_POSITION_REQUIRED_MESSAGE);
+        const unmet = unmetRequirement({ requires }, values);
+        if (unmet) {
+          throw new RepeaterInputError(unmet);
         }
         const url = buildQueryUrl(values, values.radius);
         log.setStatus(`Querying ${label}...`);
-        // Both the request and the body read sit inside the deadline: the
-        // error-path read of a failed response can stall exactly as the success
-        // path can, and either one strands the submit button on "Querying...".
-        const text = await withRequestTimeout(`${label} query`, async (signal) => {
-          const response = await fetch(url.toString(), { signal });
-          if (!response.ok) {
-            const body = await response.text();
-            throw new Error(`${actionLabel} query failed: HTTP ${response.status}\n${body.slice(0, 800)}`);
-          }
-          return response.text();
-        });
-        const parsed = parseRxfRecords(text, { source: adapterId });
-        const fetched = parsed.records.length + parsed.unusable.length;
+        const preview = await previewBodyFor(values);
+        let found: { records: RepeaterRecord[]; unusable: SkippedRepeater[] };
+        if (preview && values.position) {
+          found = withinRadius(preview, values.position, Number(values.radius));
+        } else {
+          // Both the request and the body read sit inside the deadline: the
+          // error-path read of a failed response can stall exactly as the success
+          // path can, and either one strands the submit button on "Querying...".
+          const headers = await requestHeaders(values);
+          const text = await withRequestTimeout(`${label} query`, async (requestSignal) => {
+            const response = await fetch(url.toString(), { headers, signal: requestSignal });
+            if (!response.ok) {
+              const body = await response.text();
+              throw new Error(`${actionLabel} query failed: HTTP ${response.status}\n${body.slice(0, 800)}`);
+            }
+            return response.text();
+          }, undefined, signal);
+          found = parseRxfRecords(text, { source: adapterId });
+        }
+        const fetched = found.records.length + found.unusable.length;
         return {
-          records: parsed.records,
-          unusable: parsed.unusable,
+          records: found.records,
+          unusable: found.unusable,
           preferredModes: rxfPreferredModes(queriedModes(values)),
           onImported: (inserted) => {
             // result_count is the point of this event: a query that returns
@@ -667,7 +861,7 @@ export function createRepeaterAdapters(
               located: values.position ? "yes" : "no",
               result_count: fetched,
             });
-            log.logDebug(`${actionLabel.toUpperCase()} QUERY ${url.toString()}`);
+            log.logDebug(`${actionLabel.toUpperCase()} QUERY ${url.toString()}${preview ? " (answered from the map preview)" : ""}`);
             log.logDebug(`${actionLabel.toUpperCase()} RESULTS ${fetched} fetched, ${inserted} inserted`);
           },
         };
@@ -719,7 +913,10 @@ export function createRepeaterAdapters(
     // line per square however little of the plan cost a request this time.
     async function recordsForSquares(
       squares: string[],
-      { onSquare }: { onSquare?: (square: { locator: string; count: number; cached: boolean }) => void } = {},
+      { onSquare, signal }: {
+        onSquare?: (square: { locator: string; count: number; cached: boolean }) => void;
+        signal?: AbortSignal;
+      } = {},
     ) {
       const held = new Map<string, RsgbRecord[]>();
       const missing: string[] = [];
@@ -732,7 +929,7 @@ export function createRepeaterAdapters(
         }
       }
       if (missing.length > 0) {
-        const fetched = await fetchRsgbRecords({ squares: missing });
+        const fetched = await fetchRsgbRecords({ squares: missing, signal });
         // fetchRsgbRecords returns one flat list, so the records are put back
         // under the square they came from. A square that legitimately holds no
         // repeaters caches as an empty list, which is what stops it being
@@ -810,7 +1007,7 @@ export function createRepeaterAdapters(
     }
 
     // The query the Query API button runs.
-    async function importRsgb(values: QueryValues): Promise<DirectoryAnswer | null> {
+    async function importRsgb(values: QueryValues, signal?: AbortSignal): Promise<DirectoryAnswer | null> {
       const position = values.position;
       if (!position) {
         throw new RepeaterInputError(POSITION_REQUIRED_MESSAGE);
@@ -838,6 +1035,7 @@ export function createRepeaterAdapters(
       // Through the cache the preview fills, so pressing Query API after
       // watching the preview does not download every square a second time.
       const records = await recordsForSquares(plan.squares, {
+        signal,
         onSquare: ({ locator, count, cached }) => log.logDebug(
           `RSGB SQUARE ${locator} -> ${count}${cached ? " (cached)" : ""}`,
         ),
@@ -894,12 +1092,13 @@ export function createRepeaterAdapters(
       fields: [
         // The directory is UK-only, so the country is fixed rather than
         // chosen: a picker with one entry is a control that cannot do
-        // anything.
+        // anything. Its value is what keeps the Place name lookup in the UK.
         {
           kind: "fixed",
           key: "country",
           label: "Country",
           text: `${flagEmojiFromCountryCode(RSGB_COUNTRY_CODE)} ${RSGB_COUNTRY_LABEL}`,
+          value: RSGB_COUNTRY_CODE,
         },
         {
           kind: "checkboxGroup",
@@ -929,12 +1128,6 @@ export function createRepeaterAdapters(
           defaults: RSGB_DEFAULT_MODES,
         },
         { kind: "checkbox", key: "only", label: "Only operational", checked: true },
-        // Above the coordinates because it is how most people know where they
-        // are: picking a place fills latitude, longitude and the locator and
-        // recentres the preview, so the two rows below read as the result of
-        // this one rather than as something to fill in by hand.
-        { kind: "city", key: "city", label: "Place name", placeholder: "e.g. Manchester" },
-        { kind: "position", locatorPlaceholder: "e.g. IO91WM" },
         {
           kind: "number",
           key: "radius",
@@ -943,14 +1136,21 @@ export function createRepeaterAdapters(
           max: 500,
           step: 1,
           value: RSGB_DEFAULT_RADIUS_KM,
+          sameRow: true,
         },
+        // Above the coordinates because it is how most people know where they
+        // are: picking a place fills latitude, longitude and the locator and
+        // recentres the preview, so the two rows below read as the result of
+        // this one rather than as something to fill in by hand.
+        { kind: "city", key: "city", label: "Place name", placeholder: "e.g. Manchester" },
+        { kind: "position", locatorPlaceholder: "e.g. IO91WM" },
       ],
       loadOptions: null,
-      query: (values, purpose) => {
+      query: (values, purpose, signal) => {
         if (purpose === "preview" && values.position) {
           return previewRsgb(values, values.position);
         }
-        return importRsgb(values);
+        return importRsgb(values, signal);
       },
     };
   }
@@ -973,6 +1173,11 @@ export function createRepeaterAdapters(
       insertLabel: "repeaterbook",
       toolbarButton: "channelImportRepeaterbookEl",
       sourceEndpoints: endpoints?.repeaterbook,
+      // The only directory whose API asks for a Turnstile token.
+      turnstileSiteKey,
+      turnstileBypassToken,
+      // RepeaterBook's terms ask that its data be credited where it is shown.
+      attribution: { text: "Data courtesy of RepeaterBook.com", url: "https://www.repeaterbook.com/" },
     }),
     remoteDirectoryAdapter({
       key: "irts",

@@ -15,7 +15,7 @@ import { execFile } from "node:child_process";
 import { copyFile, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 
-import { repoRoot, webDir } from "../support/repo-paths.mjs";
+import { htmlPages, repoRoot, webDir } from "../support/repo-paths.mjs";
 import { withTempDir } from "../support/temp-dir.mjs";
 
 const SCRIPT = path.join(repoRoot, "scripts", "build-model-pages.ts");
@@ -192,15 +192,16 @@ test("pages say what the driver says, not a shared default", async () => {
   await withGeneratedPages(({ pages }) => {
     const uv5r = pages.get("baofeng-uv-5r.html");
     const bf888 = pages.get("baofeng-bf-888.html");
+    const rt5r = pages.get("retevis-rt5r.html");
 
     assert.match(uv5r, /128 memory channels, numbered 0 to 127/);
     assert.match(uv5r, /Channel names up to 7 characters/);
     assert.match(bf888, /16 memory channels, numbered 1 to 16/);
     assert.match(bf888, /Channel names up to 6 characters/);
-    // The rebadge list is the main thing making one page's text unlike
-    // another's, so a change that drops it would leave the set much closer to
-    // a template than it looks.
-    assert.match(uv5r, /Retevis RT5R/);
+    // Former ALIASES models (e.g. Retevis RT5R) are now first-class registered
+    // classes with their own model pages.
+    assert.ok(rt5r, "Retevis RT5R has its own generated page");
+    assert.match(rt5r, /Retevis RT5R programming software/);
   });
 });
 
@@ -215,13 +216,20 @@ test("the sitemap lists every generated page and nothing that is missing", async
         `${name} is missing from sitemap.xml`,
       );
     }
-    // Only the model pages are generated here; index.html and about.html are
+    // Only the model pages are generated here; the static pages are
     // committed, so the sitemap may name them without this tree holding them.
     for (const url of listed) {
       const name = url.split("/radios/")[1];
       if (name) {
         assert.ok(pages.has(name), `sitemap.xml lists ${url}, which was not generated`);
       }
+    }
+    // The static pages are a hand-written list in renderSitemap, so a new one
+    // is missing from the sitemap until someone remembers to add it.
+    const host = (await readFile(path.join(repoRoot, "CNAME"), "utf8")).trim();
+    for (const page of htmlPages) {
+      const url = `https://${host}/${page === "index.html" ? "" : page}`;
+      assert.ok(listed.includes(url), `sitemap.xml does not list ${url}`);
     }
   });
 });

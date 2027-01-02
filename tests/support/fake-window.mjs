@@ -10,7 +10,8 @@
 
 // Build a fake window.
 //   hostname     - what location.hostname reports; defaults to production.
-//   href         - what location.href reports; defaults to the host's root.
+//   href         - what location.href reports; defaults to the host's root
+//                  with `search` on it.
 //   referrer     - what document.referrer reports; defaults to "" (none).
 //   displayModes - the display-mode media queries that should match.
 //   standalone   - navigator.standalone, or undefined to leave it unset (iOS
@@ -20,10 +21,14 @@
 //   fetch        - an explicit fetch, when a test needs more than version.json.
 //   broadcast    - false to leave BroadcastChannel off the window, as a browser
 //                  without it (or with site data blocked) presents it.
+//   search       - what location.search reports, the query the page was
+//                  opened with.
+//   storage      - false to leave localStorage and sessionStorage off the
+//                  window.
 // Also exposes `injected` (every node appended to document.head), `broadcasts`
 // (every message posted to a channel) and the `dispatch`/`listenerCount`/
 // `deliverBroadcast` helpers tests drive listeners through.
-// localStorage's three methods over a Map, for one fake tab.
+// Web Storage's three methods over a Map, for one fake tab.
 function memoryStorage() {
   const items = new Map();
   return {
@@ -40,13 +45,14 @@ function memoryStorage() {
 
 export function makeWindow({
   hostname = "webchirp.org",
-  href = `https://${hostname}/`,
   referrer = "",
   displayModes = [],
   standalone = undefined,
   version = { webchirpSha: "abc123" },
   fetch = async () => ({ ok: version !== null, json: async () => version }),
   broadcast = true,
+  search = "",
+  href = `https://${hostname}/${search}`,
   storage = true,
 } = {}) {
   const listeners = new Map();
@@ -82,9 +88,11 @@ export function makeWindow({
         }
       }
     },
-    location: { hostname, href },
-    // An in-memory localStorage; storage: false leaves the window without one.
+    location: { hostname, href, search },
+    // In-memory localStorage and sessionStorage; storage: false leaves the
+    // window without either.
     localStorage: storage ? memoryStorage() : undefined,
+    sessionStorage: storage ? memoryStorage() : undefined,
     injected,
     document: {
       referrer,

@@ -20,9 +20,11 @@ import {
   createNumberField,
   createPositionField,
   createSelectField,
+  createTurnstileField,
 } from "./query-fields.ts";
+import { resolveTurnstileBypassToken, resolveTurnstileSiteKey } from "../turnstile.ts";
 import type { UiContext } from "../types/ui-context.js";
-import type { QueryField } from "./query-fields.ts";
+import type { QueryField, QueryGate } from "./query-fields.ts";
 import type { City, FieldOption } from "./query-fields.ts";
 import type { FieldConfig, PreviewSummary, QueryValues, RepeaterSource } from "./repeater-sources.ts";
 import { errorFields } from "../error-details.ts";
@@ -77,11 +79,15 @@ export function createRepeaterQuery(ctx: UiContext) {
   const { dom, state, log } = ctx;
 
   // przemienniki.net and RepeaterBook depend on the configured proxy base; a
-  // blank base hides them. IRTS remains available through api.codeplug.org so
+  // blank base hides them. IRTS remains available through api.webchirp.org so
   // a service failure is visible when the user tries it, rather than silently
   // removing the action.
   const endpoints = buildRepeaterEndpoints(resolveRepeaterApiBase());
-  const sources = createRepeaterSources(ctx, { endpoints });
+  const sources = createRepeaterSources(ctx, {
+    endpoints,
+    turnstileSiteKey: resolveTurnstileSiteKey(),
+    turnstileBypassToken: resolveTurnstileBypassToken(),
+  });
   const sourceButtonTitles = new Map<string, string>();
   for (const source of sources) {
     sourceButtonTitles.set(source.key, dom[source.toolbarButton].title);
@@ -100,6 +106,9 @@ export function createRepeaterQuery(ctx: UiContext) {
   let fieldInstances: QueryField[] = [];
   let positionField: ReturnType<typeof createPositionField> | null = null;
   let cityField: ReturnType<typeof createCityField> | null = null;
+  // Every country the open form's Country picker offers, so a Place name
+  // lookup with no country chosen still stays inside the directory's coverage.
+  let countryChoices: string[] = [];
   const positionState = { latitudeText: "", longitudeText: "" };
   // What the Place name box last settled on. Kept for the same reason
   // the coordinates are: it is where the user is, which does not change with
@@ -118,11 +127,17 @@ export function createRepeaterQuery(ctx: UiContext) {
   // twice. An RSGB fan-out over 24 squares takes seconds, so the window is
   // wide enough to hit by double-clicking.
   let queryInFlight = false;
+  // The query the open modal is running, or null. Cancel and the backdrop
+  // close the modal without waiting for it, so the user can be in another
+  // directory's form by the time it answers; closing aborts it, and only the
+  // query still held here may insert rows, close the modal or free the button.
+  let currentQuery: AbortController | null = null;
   // Browser-reported connectivity only. Request failures do not change this;
   // web/js/ui/connectivity.ts updates it from online/offline events.
   let online = true;
-  // Why the form as it stands cannot be queried, or "" when it can. Held
-  // beside queryInFlight because both disable the same button and either can
+  // Why the form as it stands cannot be queried -- a filter it still needs, or
+  // the bot check a request of its own would wait for -- or "" when it can.
+  // Held beside queryInFlight because both disable the same button and either can
   // change while the other holds: re-enabling after a query must not undo the
   // gate, and filling the form in mid-query must not enable the button early.
   let submitBlockedReason = "";
@@ -180,10 +195,50 @@ export function createRepeaterQuery(ctx: UiContext) {
   // outage does, so every unfilled form filed a Sentry event for something no
   // one could fix in the code.
   function refreshSubmitState() {
-    const values = fieldInstances.length > 0 ? collectValues() : {};
-    submitBlockedReason = unmetRequirement(activeSource, values);
+    const values = fieldInstances.length > 0 ? collectValues() : null;
+    submitBlockedReason = unmetRequirement(activeSource, values || {}) || (values ? gateReason(values) : "");
     applySubmitState();
   }
+
+  // The field every directory request waits for (RepeaterBook's bot check),
+  // or null when the open form has none.
+  function requestGate(): QueryGate | null {
+    return fieldInstances.find((instance) => instance.gate)?.gate || null;
+  }
+
+  // Why Query API, pressed now, would have to wait for the gate, or "" when
+  // it would not: a preview already fetched answers it without a request, and
+  // one already sent with its token answers it without another. Holding the
+  // button back is what turns "Querying..." spent waiting on a challenge into a
+  // reason given before the click.
+  function gateReason(values: QueryValues): string {
+    const gate = requestGate();
+    if (!gate) {
+      return "";
+    }
+    const coverage = activeSource.importCoverage?.(values) || "request";
+    if (coverage === "cached" || (coverage === "pending" && !gate.waiting())) {
+      return "";
+    }
+    return gate.reason();
+  }
+
+  // The gate moved -- a token arrived or was spent, Cloudflare wants a click,
+  // a check failed or expired -- so the button, and the caption that explains
+  // it, may say something different now.
+  function onGateChange(): void {
+    refreshSubmitState();
+    if (!isModalOpen()) {
+      return;
+    }
+    if (previewProgressGeneration === previewGeneration) {
+      showPreviewProgress();
+    } else if (unplacedCaptionGeneration === previewGeneration) {
+      showUnplacedCaption();
+    }
+  }
+
+  let unsubscribeGate: (() => void) | null = null;
 
   // A city was committed in the autocomplete: its coordinates become the
   // form's position. setPosition() is the same entry point geolocation and the
@@ -212,10 +267,16 @@ export function createRepeaterQuery(ctx: UiContext) {
   }
 
   function buildFields(source: RepeaterSource, loadedOptions: Record<string, FieldOption[]> | null): void {
+    unsubscribeGate?.();
+    unsubscribeGate = null;
+    for (const instance of fieldInstances) {
+      instance.dispose?.();
+    }
     dom.repeaterQueryGridEl.innerHTML = "";
     fieldInstances = [];
     positionField = null;
     cityField = null;
+    countryChoices = [];
     // Nodes a field wants at the foot of the grid rather than at its own place
     // in the config order. Only the position field's map preview uses this: it
     // pictures the whole query, range circle included, so it belongs after the
@@ -229,7 +290,8 @@ export function createRepeaterQuery(ctx: UiContext) {
           // The field contacts nothing itself. No position hint is sent: the
           // ranking it buys is not worth putting the form's location in a query
           // string on every keystroke. fetchCitySuggestions still takes it.
-          search: (query) => fetchCitySuggestions(endpoints.cities, query),
+          search: (query) => fetchCitySuggestions(endpoints.cities, query, { countries: cityCountries() }),
+          searchScope: () => cityCountries().join(","),
           // Not reportActionError: a failed suggestion is not a failed action
           // and must not take over the status line the real query uses.
           onError: (error) => log.logDebug(`CITY LOOKUP FAILED ${errorDetails(error)}`),
@@ -262,12 +324,15 @@ export function createRepeaterQuery(ctx: UiContext) {
           // position can be compared. Which source was open, never where the
           // drag landed — the coordinates stay in the form.
           onPan: () => trackEvent("repeater_map_panned", { repeater_source: activeSource.key }),
+          onRangeChange: (km) => setRangeFromMap(km),
         });
         positionField = field;
         instance = field;
         // The button is recreated with the field on every open, so the
         // listener attaches here rather than in bindEvents.
         field.geolocateButton.addEventListener("click", onGeolocateClick);
+      } else if (config.kind === "turnstile") {
+        instance = createTurnstileField(config);
       } else {
         const factory = FIELD_FACTORIES[config.kind];
         const options = config.optionsKey
@@ -275,9 +340,23 @@ export function createRepeaterQuery(ctx: UiContext) {
           : config.options;
         // Each factory reads the options of its own kind off the config.
         instance = (factory as (config: FieldConfig) => QueryField)({ ...config, options });
+        if (config.key === "country") {
+          countryChoices = (options || []).map((option) => option.value);
+        }
       }
-      for (const node of instance.nodes) {
-        dom.repeaterQueryGridEl.appendChild(node);
+      // A field that shares the previous one's row joins its control in a row
+      // of their own (.modal-inline-row in web/styles.css), label and all, so
+      // the grid still sees one label and one control.
+      const previousControl = dom.repeaterQueryGridEl.lastElementChild;
+      if ("sameRow" in config && config.sameRow && previousControl) {
+        const row = document.createElement("div");
+        row.className = "modal-inline-row";
+        previousControl.replaceWith(row);
+        row.append(previousControl, ...instance.nodes);
+      } else {
+        for (const node of instance.nodes) {
+          dom.repeaterQueryGridEl.appendChild(node);
+        }
       }
       tailNodes.push(...(instance.tailNodes || []));
       fieldInstances.push(instance);
@@ -286,13 +365,15 @@ export function createRepeaterQuery(ctx: UiContext) {
       dom.repeaterQueryGridEl.appendChild(node);
     }
     bindRangeToPreview();
+    unsubscribeGate = requestGate()?.subscribe(onGateChange) || null;
   }
 
   // Feed the range filter's value to the position field, which draws it as a
   // circle on its map preview and frames the map around it. This runs after
-  // the build loop rather than inside it because the range field is declared
-  // after the position field it has to reach — and both are rebuilt on every
-  // open, so the listener is attached here rather than in bindEvents.
+  // the build loop rather than inside it because the two fields are built in
+  // config order, and whichever comes first cannot reach the other yet -- and
+  // both are rebuilt on every open, so the listener is attached here rather
+  // than in bindEvents.
   function bindRangeToPreview() {
     const range = fieldInstances.find((instance) => instance.key === RANGE_FIELD_KEY);
     const field = positionField;
@@ -306,6 +387,27 @@ export function createRepeaterQuery(ctx: UiContext) {
     applyRange();
   }
 
+  // A pinch on the map preview asks for a radius. It is written into the range
+  // box within the box's own limits and step, and announced with the input
+  // event typing would fire, so the map, the directory preview and the submit
+  // state all follow it exactly as they follow a typed value. Answers with the
+  // radius the box now holds.
+  function setRangeFromMap(km: number): number {
+    const input = fieldInstances.find((instance) => instance.key === RANGE_FIELD_KEY)?.input;
+    if (!input || !Number.isFinite(km)) {
+      return Number.NaN;
+    }
+    const step = Number(input.step) || 1;
+    const min = input.min === "" ? step : Number(input.min);
+    const max = input.max === "" ? Number.POSITIVE_INFINITY : Number(input.max);
+    const next = Math.min(max, Math.max(min, Math.round(km / step) * step));
+    if (input.value !== String(next)) {
+      input.value = String(next);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    return next;
+  }
+
   // Ask the active source what its current filters would return, and hand the
   // positions to the map. Nothing here can fail the form: a preview is a hint,
   // so a directory that refuses one leaves the map as it was and says so under
@@ -316,32 +418,66 @@ export function createRepeaterQuery(ctx: UiContext) {
   // directory, whose answer must never be drawn under the first one's filters.
   let previewGeneration = 0;
   let previewTimer = 0;
+  // The generation of the preview whose wait the caption is showing, so a
+  // change in the gate can redraw it; -1 when no preview is waiting to be drawn.
+  let previewProgressGeneration = -1;
+  // The generation whose caption showUnplacedCaption() drew -- no position, or
+  // no range to preview -- so a change in the gate can redraw it too. Drawing
+  // it is the last thing that generation does, and every other caption is
+  // drawn under a generation of its own, so the two match only while it is
+  // the caption on screen.
+  let unplacedCaptionGeneration = -1;
+
+  // Caption a preview still on its way: with where the bot check stands while
+  // its request waits on one, plainly loading otherwise.
+  function showPreviewProgress(): void {
+    const gate = requestGate();
+    if (gate?.waiting()) {
+      positionField?.setMarkers(null, "verifying", { reason: gate.reason() });
+    } else {
+      positionField?.setMarkers(null, "loading");
+    }
+  }
 
   async function runPreview(source: RepeaterSource, values: QueryValues): Promise<void> {
     const generation = previewGeneration;
-    positionField?.setMarkers(null, "loading");
+    previewProgressGeneration = generation;
     let result: PreviewSummary | null = null;
     try {
-      result = await source.previewQuery(values);
+      const answer = source.previewQuery(values);
+      // The preview has asked for its token, or registered itself as on its
+      // way, before its first await: an import of the same search waits on it
+      // now rather than asking again, so the button can say so straight away.
+      refreshSubmitState();
+      showPreviewProgress();
+      result = await answer;
     } catch (error) {
+      refreshSubmitState();
       if (generation !== previewGeneration) {
         return;
       }
+      previewProgressGeneration = -1;
       positionField?.setMarkers(null, "failed");
       // The whole error, as the city lookup logs it: a preview that fails
       // inside the XML parser is only diagnosable from the stack.
       log.logDebug(`${source.actionLabel.toUpperCase()} PREVIEW FAILED ${errorDetails(error)}`);
       return;
     }
+    // Whichever preview this was, its answer is cached now and may cover what
+    // the form asks.
+    refreshSubmitState();
     if (generation !== previewGeneration) {
       return;
     }
+    previewProgressGeneration = -1;
     // null is the sources' "there was nothing to ask" — a blank, zero or
     // negative radius. Reporting it as an empty answer would caption the map
     // "0 in range" and log a successful zero-result preview, when in fact no
-    // directory was contacted and the form simply is not filled in yet.
+    // directory was contacted and the form simply is not filled in yet. A form
+    // that also cannot be submitted (a location with no range bounds no
+    // search) says why under the map, as one with no location does.
     if (!result) {
-      positionField?.setMarkers([], "off");
+      showUnplacedCaption();
       return;
     }
     positionField?.setMarkers(result.points, "ok", {
@@ -353,6 +489,20 @@ export function createRepeaterQuery(ctx: UiContext) {
       unsupported: result.unsupported || 0,
     });
     log.logDebug(`${source.actionLabel.toUpperCase()} PREVIEW ${result.points.length} repeater(s)${result.truncated ? " (area clipped)" : ""}${result.unsupported ? `, ${result.unsupported} unsupported` : ""}${result.unmapped ? `, ${result.unmapped} unmapped` : ""}`);
+  }
+
+  // No position, or no range to preview, is not a failed preview, it is a form
+  // not yet filled in: the map has no answer to draw, and a count under it
+  // would be counting nothing. A form that cannot be submitted as it stands says why under the
+  // map instead of staying blank, because that is the readable half of the
+  // disabled Query API button -- a title attribute is nothing on a phone.
+  // Only when it cannot: a country-wide search is runnable and simply has no
+  // position to preview, so it keeps the blank caption -- until it has to wait
+  // for the bot check, which is said here for the same reason.
+  function showUnplacedCaption(): void {
+    unplacedCaptionGeneration = previewGeneration;
+    const blocked = submitBlockedReason.length > 0;
+    positionField?.setMarkers([], blocked ? "needed" : "off", { reason: submitBlockedReason });
   }
 
   // Called by every control in the form. The work is deferred, so a drag that
@@ -385,16 +535,8 @@ export function createRepeaterQuery(ctx: UiContext) {
       return;
     }
     const values = collectValues();
-    // No position is not a failed preview, it is a form not yet filled in: the
-    // map is showing its stand-in line, and a count under it would be counting
-    // nothing. A form that cannot be submitted as it stands says why under the
-    // map instead of staying blank, because that is the readable half of the
-    // disabled Query API button -- a title attribute is nothing on a phone.
-    // Only when it cannot: a country-wide search is runnable and simply has no
-    // position to preview, so it keeps the blank caption.
     if (!values.position) {
-      const blocked = submitBlockedReason.length > 0;
-      positionField?.setMarkers([], blocked ? "needed" : "off", { reason: submitBlockedReason });
+      showUnplacedCaption();
       return;
     }
     const source = activeSource;
@@ -402,6 +544,15 @@ export function createRepeaterQuery(ctx: UiContext) {
       previewTimer = 0;
       runPreview(source, values);
     }, PREVIEW_QUERY_DEBOUNCE_MS);
+  }
+
+  // The countries a Place name lookup is restricted to: the one the form's
+  // Country field holds, or while it holds none every country it offers -- a
+  // place outside them is a position the directory has no repeaters near. A
+  // form with no Country field, or an empty list, restricts nothing.
+  function cityCountries(): string[] {
+    const chosen = String(fieldInstances.find((instance) => instance.key === "country")?.value() ?? "").trim();
+    return chosen ? [chosen] : countryChoices;
   }
 
   function collectValues(): QueryValues {
@@ -430,6 +581,11 @@ export function createRepeaterQuery(ctx: UiContext) {
       schedulePreview();
     } else {
       // Nothing in flight may land on a closed modal, or on the next one.
+      if (currentQuery) {
+        currentQuery.abort();
+        currentQuery = null;
+        setQueryBusy(false);
+      }
       previewGeneration += 1;
       if (previewTimer) {
         clearTimeout(previewTimer);
@@ -467,6 +623,15 @@ export function createRepeaterQuery(ctx: UiContext) {
     activeSource = source;
     buildFields(source, loadedOptions);
     dom.repeaterQueryTitleEl.textContent = source.title;
+    // Only a directory that asks to be credited has a link in the button row.
+    const attributionEl = dom.repeaterQueryAttributionEl;
+    attributionEl.hidden = !source.attribution;
+    attributionEl.textContent = source.attribution?.text || "";
+    if (source.attribution) {
+      attributionEl.href = source.attribution.url;
+    } else {
+      attributionEl.removeAttribute("href");
+    }
     setModalOpen(true);
     // Paired with repeater_import, this shows how many people open the filter
     // modal and never run a query.
@@ -580,6 +745,8 @@ export function createRepeaterQuery(ctx: UiContext) {
       if (queryInFlight || !online) {
         return;
       }
+      const query = new AbortController();
+      currentQuery = query;
       setQueryBusy(true);
       // Captured before the await, for the same reason the clone paths capture
       // the radio: Cancel and the backdrop close the modal without waiting for
@@ -593,10 +760,26 @@ export function createRepeaterQuery(ctx: UiContext) {
           setModalOpen(false);
           return;
         }
-        await source.runQuery(collectValues());
+        await source.runQuery(collectValues(), query.signal);
+        // Cancelled while it ran: the modal is closed already, and may since
+        // have been reopened for a query this one must not close. Nothing was
+        // inserted, so it did not end "ok" either; a query the user walked
+        // away from has no outcome to record.
+        if (query.signal.aborted) {
+          return;
+        }
         recordFlow(FLOWS.REPEATER_QUERY, OUTCOMES.OK, { repeater_source: source.key });
         setModalOpen(false);
       } catch (error) {
+        // Whatever a cancelled query fails with afterwards -- its own aborted
+        // request, a Turnstile wait the next form's rebuild closed, a network
+        // error it would have hit anyway -- lands on a modal the user already
+        // closed on it. It is no defect for Sentry and no failed lookup for
+        // the metric, so it goes to the debug panel alone.
+        if (query.signal.aborted) {
+          log.logDebug(`${source.actionLabel.toUpperCase()} QUERY CANCELLED ${errorDetails(error)}`);
+          return;
+        }
         // The only place a failed directory lookup is reported at all: the
         // repeater_import event fires on success, so until now a proxy that
         // started returning errors looked exactly like nobody running a query.
@@ -625,7 +808,10 @@ export function createRepeaterQuery(ctx: UiContext) {
           log.reportActionError(`${source.actionLabel} query`, error);
         }
       } finally {
-        setQueryBusy(false);
+        if (currentQuery === query) {
+          currentQuery = null;
+          setQueryBusy(false);
+        }
       }
     });
   }

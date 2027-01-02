@@ -24,6 +24,7 @@ import { createRepeaterMap } from "./ui/repeater-map.ts";
 import { createCodeplugIo } from "./ui/codeplug-io.ts";
 import { createSerialActions } from "./ui/serial-actions.ts";
 import { createInstallButton } from "./ui/install-button.ts";
+import { createToolbarMenu } from "./ui/toolbar-menu.ts";
 import { createConnectivity } from "./ui/connectivity.ts";
 import {
   classifyErrorKind,
@@ -66,6 +67,7 @@ export function createUiController() {
     // reorder shortcuts stand down while one is open.
     isAnyModalOpen: () =>
       notice.isModalOpen()
+      || ctx.codeplugIo.isImportChoiceModalOpen()
       || ctx.repeaterQuery.isModalOpen()
       || ctx.repeaterMap.isModalOpen()
       || ctx.channelExtra.isModalOpen()
@@ -74,7 +76,6 @@ export function createUiController() {
     // The grid owns the row selection; the controls that only apply to one
     // (the bulk editor) are told through here rather than polling it.
     channelSelectionChanged: () => ctx.bulkEdit.refreshAvailability(),
-    currentViewLabel: () => currentViewLabel(),
   };
 
   // Modules hang off one context object so siblings can reach each other
@@ -94,10 +95,11 @@ export function createUiController() {
   const codeplugIo = createCodeplugIo(ctx);
   const serial = createSerialActions(ctx);
   const installButton = createInstallButton(ctx);
+  const toolbarMenu = createToolbarMenu(ctx);
   const connectivity = createConnectivity(ctx);
   Object.assign(ctx, {
     session, settings, table, channelExtra, bulkEdit, catalog, repeaterQuery, repeaterMap,
-    codeplugIo, serial, installButton, connectivity,
+    codeplugIo, serial, installButton, toolbarMenu, connectivity,
   });
 
   exposeCurrentRowsForDebugging(state);
@@ -130,10 +132,6 @@ export function createUiController() {
     state.runtimeApi = api;
   }
 
-  function currentViewLabel() {
-    return state.currentEditorView === "settings" ? "radio settings" : "channels";
-  }
-
   function setEditorView(nextView: string) {
     state.currentEditorView = nextView === "settings" ? "settings" : "channels";
     const channelsActive = state.currentEditorView === "channels";
@@ -162,11 +160,13 @@ export function createUiController() {
     catalog.bindEvents();
     serial.bindEvents();
     installButton.bindEvents();
+    toolbarMenu.bindEvents();
     connectivity.bindEvents();
 
     // Escape closes the topmost open surface: a notice, which is shown over
     // whatever else is open, then the import prompt, then the channel extras
-    // editor, then the bulk editor, then the repeater modals and export menu.
+    // editor, then the bulk editor, then the repeater modals, the export menu
+    // and the phone toolbar's fold.
     document.addEventListener("keydown", (event) => {
       if (event.key === "Escape") {
         if (notice.isModalOpen()) {
@@ -196,7 +196,17 @@ export function createUiController() {
         if (codeplugIo.isExportMenuOpen()) {
           codeplugIo.closeExportMenu();
           dom.exportMenuToggleEl.focus();
+          return;
         }
+        if (toolbarMenu.isOpen()) {
+          toolbarMenu.close();
+          dom.toolbarMoreToggleEl.focus();
+        }
+        return;
+      }
+      // Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z undo and redo the channel grid; the
+      // table decides when the browser's own undo of a cell's typing wins.
+      if (table.handleUndoKey(event)) {
         return;
       }
       if (event.altKey && (event.key === "ArrowUp" || event.key === "ArrowDown")) {
