@@ -2,8 +2,8 @@
 //
 // Two things depend on this. V8 coverage only reports files it actually
 // loaded, so a module no test touches is absent from the report rather than
-// listed at 0% -- before this test that quietly kept web/app.js,
-// web/js/runtime-rpc.js, web/js/tooltip.js and web/js/version-info.js (805
+// listed at 0% -- before this test that quietly kept web/app.ts,
+// web/js/runtime-rpc.ts, web/js/tooltip.ts and web/js/version-info.ts (805
 // lines) out of the denominator, and the headline percentage was measured
 // against a codebase smaller than the one that deploys. And an import is its
 // own assertion: a typo in a relative specifier, a module renamed without its
@@ -22,10 +22,11 @@ import { pathToFileURL } from "node:url";
 // tests/support/cdn-imports.mjs.
 import "../support/register-cdn-imports.mjs";
 
-import { installFakeDom } from "../support/fake-dom.mjs";
+import { FakeCacheStorage } from "../support/fake-cache-storage.mjs";
+import { installIndexPage } from "../support/index-page.mjs";
 import { webDir } from "../support/repo-paths.mjs";
 
-// Every .js/.mjs under web/, repo-relative and sorted so the test order (and
+// Every .js/.mjs/.ts module under web/ (not a .d.ts, which only tsc reads), repo-relative and sorted so the test order (and
 // any failure) is stable across machines.
 function shippedModulePaths(dir = webDir) {
   const found = [];
@@ -33,60 +34,109 @@ function shippedModulePaths(dir = webDir) {
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
       found.push(...shippedModulePaths(full));
-    } else if (/\.m?js$/.test(entry.name)) {
+    } else if (/(?<!\.d)\.(?:m?js|ts)$/.test(entry.name)) {
       found.push(full);
     }
   }
   return found.sort();
 }
 
-// The globals a module may touch while it is being evaluated. This is not a
-// browser: it is the smallest surface that lets top-level code run to
-// completion, because what is under test is that the module loads, not that it
-// works. `vivify` hands out an element for any selector, so a module that
-// wires up its DOM at import time finds one.
-function installBrowserGlobals() {
-  const dom = installFakeDom({
-    // Hand out an element for any selector a module asks for while loading.
-    // The tag is the selector's own leading tag name where it has one, so
-    // "input#foo" is an input; an id-only selector becomes a div, which is
-    // enough for code that only stores the handle or sets textContent.
-    vivify: (selector) => selector.trim().match(/^([a-zA-Z][\w-]*)/)?.[1] || "div",
+// The page under web/ whose <script type="module"> loads each module, for the
+// modules that wire up their page's DOM as they load (web/js/serial-test-page.ts
+// queries serial-test.html's elements at import time). A module no page names
+// directly is imported by another module, under index.html.
+function pageOfEachModule() {
+  const pages = new Map();
+  for (const name of fs.readdirSync(webDir).filter((file) => file.endsWith(".html"))) {
+    const html = fs.readFileSync(path.join(webDir, name), "utf8");
+    for (const [, src] of html.matchAll(/<script type="module" src="\.\/([^"]+)"/g)) {
+      const modulePath = path.join(webDir, src);
+      if (name === "index.html" || !pages.has(modulePath)) {
+        pages.set(modulePath, name);
+      }
+    }
+  }
+  return pages;
+}
+
+// The globals a module may touch while it is being evaluated: the page the
+// module ships in, plus a few stand-ins. What is under test is that the module
+// loads, not that it works.
+function installBrowserGlobals(page) {
+  const dom = installIndexPage({
+    page,
     navigator: {
       userAgent: "FakeBrowser/1.0",
-      // No serial or usb key at all. web/js/serial.js and
-      // web/js/serial-test-page.js test for support with the `in` operator, so
+      // No serial or usb key at all. web/js/serial.ts and
+      // web/js/serial-test-page.ts test for support with the `in` operator, so
       // a key present with the value undefined reads as supported -- the
-      // opposite of what is wanted here. web/app.js branches on that at import
+      // opposite of what is wanted here. web/app.ts branches on that at import
       // time and logs down either path; with both absent it takes the
-      // unsupported branch, which is the one worth loading under a fake DOM.
+      // unsupported branch, which is the one a page without serial takes.
     },
     globals: {
-      // web/js/version-info.js fetches ./version.json as it loads and swallows
+      // web/js/version-info.ts fetches ./version.json as it loads and swallows
       // any failure, so a rejecting fetch exercises its own error path.
       fetch: async () => {
         throw new Error("fetch is not available in the module-loading test");
       },
       WebAssembly: globalThis.WebAssembly,
-      location: { href: "https://example.invalid/", search: "", hash: "" },
     },
   });
   return dom;
+}
+
+// web/sw.ts runs in a service worker, not a page: as it loads it reads its
+// registration's scope, opens nothing yet, and binds its events on the worker
+// global. Stand-ins for exactly that, set for its import and removed after.
+const SERVICE_WORKER_MODULE = path.join(webDir, "sw.ts");
+
+function installServiceWorkerGlobals() {
+  const stubs = {
+    registration: { scope: "https://webchirp.test/" },
+    clients: { claim: async () => {}, matchAll: async () => [] },
+    skipWaiting: async () => {},
+    caches: new FakeCacheStorage(),
+    addEventListener: () => {},
+  };
+  const saved = Object.fromEntries(Object.keys(stubs).map((name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)]));
+  for (const [name, value] of Object.entries(stubs)) {
+    Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
+  }
+  return () => {
+    for (const [name, descriptor] of Object.entries(saved)) {
+      if (descriptor) {
+        Object.defineProperty(globalThis, name, descriptor);
+      } else {
+        delete globalThis[name];
+      }
+    }
+  };
 }
 
 test("every shipped browser module loads", async (t) => {
   const modulePaths = shippedModulePaths();
   assert.ok(modulePaths.length > 20, "the walk should find the whole web/ tree");
 
-  const dom = installBrowserGlobals();
+  const pages = pageOfEachModule();
+  let dom = installBrowserGlobals("index.html");
   t.after(() => dom.restore());
 
   const failures = [];
-  for (const modulePath of modulePaths) {
+  // index.html's modules first, then each other page's under its own markup.
+  const pageOf = (modulePath) => pages.get(modulePath) || "index.html";
+  const ordered = [...modulePaths].sort((a, b) => (pageOf(a) === "index.html" ? 0 : 1) - (pageOf(b) === "index.html" ? 0 : 1));
+  for (const modulePath of ordered) {
+    if (pageOf(modulePath) !== "index.html") {
+      dom = installBrowserGlobals(pageOf(modulePath));
+    }
+    const restoreWorker = modulePath === SERVICE_WORKER_MODULE ? installServiceWorkerGlobals() : () => {};
     try {
       await import(pathToFileURL(modulePath).href);
     } catch (error) {
       failures.push(`${path.relative(process.cwd(), modulePath)}: ${error && error.message}`);
+    } finally {
+      restoreWorker();
     }
   }
 

@@ -3,25 +3,34 @@
 Derived from the driver's ``RadioFeatures``: which columns apply, the valid
 choices for each enumerated one, the memory bounds and the power levels with
 their wattages, so the grid can constrain edits before the upload preflight
-ever runs.
+ever runs. The Location column also lists the channels of the session's image
+the driver will not erase, so the grid can refuse to delete them, and the
+memories it could not decode, so the grid never offers one as empty.
 """
 
 from __future__ import annotations
 
+import functools
 from typing import TYPE_CHECKING
 
 
 from chirp import chirp_common
 
-from webchirp_bridge.channel_rows import CSV_HEADERS, _blank_csv_radio, _row_from_memory
+from webchirp_bridge.channel_rows import (
+    CSV_HEADERS,
+    DV_FIELD_HEADERS,
+    _blank_csv_radio,
+    _row_from_memory,
+)
 from webchirp_bridge.radio_files import _blank_radio_instance
 from webchirp_bridge.power_levels import _power_level_watts
 from webchirp_bridge.session import resolve_session
 
 if TYPE_CHECKING:
     from typing import Any, Callable, Iterable, Optional
+    from webchirp_bridge.session import RadioSession
 
-DV_ONLY_HEADERS = ["URCALL", "RPT1CALL", "RPT2CALL", "DVCODE"]
+DV_ONLY_HEADERS = list(DV_FIELD_HEADERS.values())
 
 
 def _memory_defaults() -> dict[str, str]:
@@ -205,17 +214,57 @@ def get_radio_column_metadata(session_id: str) -> dict[str, Any]:
     (web/python/webchirp_bridge/channel_rows.py) and the level resolver
     (web/python/webchirp_bridge/power_levels.py) all read the loaded image's
     Low/Mid/High. So a downloaded channel carried a level its own dropdown did
-    not list, and re-selecting the radio silently blanked it
-    (dropUnsupportedPowerValues in web/js/ui/channel-table.js).
+    not list, and re-selecting the radio silently rewrote it as one it did
+    not hold (adoptPowerLevels in web/js/ui/channel-table.ts).
     """
-    session = resolve_session(session_id)
+    return _column_metadata_for_session(resolve_session(session_id))
+
+
+def _column_metadata_for_session(session: Optional[RadioSession]) -> dict[str, Any]:
+    """The grid schema for a session, or the default schema for no session.
+
+    Shared by the RPC above and by the edit check in
+    web/python/webchirp_bridge/row_validation.py, which has to apply exactly
+    the rules the grid was built from.
+    """
+    if session is None:
+        return get_default_schema()
     radio = session.describing_instance()
     if radio is None:
         # Nothing instantiable: go through the blank builder so the driver's
         # own constructor error reaches the debug panel, rather than reporting
         # a schema the grid would treat as this radio's real one.
         radio = _blank_radio_instance(session.radio_cls)
-    return _column_metadata_for_radio(radio)
+    metadata = _column_metadata_for_radio(radio)
+    if session.undeletable_channels:
+        # The occupied slots the grid must not empty: desktop CHIRP refuses to
+        # delete these, and an upload that omits one keeps it on the radio. A
+        # fact about the session's image rather than the driver's features,
+        # recorded when its rows were read (_read_radio_payload).
+        metadata["columns"]["Location"]["undeletable"] = sorted(
+            session.undeletable_channels
+        )
+    if session.unreadable_channels:
+        # The memories get_memory raised on when the image was read: absent
+        # from the rows, but not empty, and an upload leaves them as they are
+        # unless a row is written over one (_apply_rows_to_radio_instance).
+        # The grid's empty-memory rows must not offer one of them as a free
+        # slot to type into.
+        metadata["columns"]["Location"]["unreadable"] = sorted(
+            session.unreadable_channels
+        )
+    return metadata
+
+
+def _cached_column_metadata(session: Optional[RadioSession]) -> dict[str, Any]:
+    """``_column_metadata_for_session``, built once per image; read-only for the caller.
+
+    The grid's per-edit check asks for the schema on every committed cell, and
+    for an image-backed session that is an image parse each time.
+    """
+    if session is None:
+        return _default_schema()
+    return session.image_memo("column_metadata", lambda: _column_metadata_for_session(session))
 
 
 def get_default_schema() -> dict[str, Any]:
@@ -230,3 +279,9 @@ def get_default_schema() -> dict[str, Any]:
     the same code path a selected radio uses.
     """
     return _column_metadata_for_radio(_blank_csv_radio())
+
+
+@functools.cache
+def _default_schema() -> dict[str, Any]:
+    """``get_default_schema()``, built once: CHIRP's CSV driver never changes. Read-only."""
+    return get_default_schema()

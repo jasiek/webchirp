@@ -2,7 +2,7 @@
 // a deployed hostname that drifted away from CNAME, and an unreachable host
 // being treated the same as a first deploy. Both cost the live site its
 // post-deploy cache window for a week before anyone noticed, because the
-// script exited 0 either way (see FINDINGS.md, pages-deploy-and-cache-window).
+// script exited 0 either way.
 // A third case fails identically but for a benign reason -- a CNAME moved to a
 // domain Pages has not been told about -- so what is pinned there is the
 // message, which is all that tells the two apart.
@@ -19,7 +19,7 @@ import { createServer } from "node:http";
 import { repoRoot } from "../support/repo-paths.mjs";
 import { withTempDir } from "../support/temp-dir.mjs";
 
-const SCRIPT = path.join(repoRoot, "scripts", "retain-deployed-assets.mjs");
+const SCRIPT = path.join(repoRoot, "scripts", "retain-deployed-assets.ts");
 
 // The script resolves CNAME and dist/ relative to its cwd, so each case gets a
 // throwaway repo rather than running against the real tree. Runs fn with the
@@ -34,8 +34,8 @@ function withTempRepo(cname, fn) {
   });
 }
 
-// Serves a fixed route table to fn; every other path 404s, like Pages (no SPA
-// fallback). The server is closed once fn settles, however it settles.
+// Serves a fixed route table to fn; every other path 404s, like both hosts (no
+// SPA fallback). The server is closed once fn settles, however it settles.
 async function withSite(routes, fn) {
   const server = createServer((req, res) => {
     const body = routes[req.url.split("?")[0]];
@@ -83,11 +83,11 @@ test("the workflow passes no host, so CNAME stays the single source", async () =
   const workflow = await readFile(path.join(repoRoot, ".github/workflows/pages.yml"), "utf8");
   const invocation = workflow
     .split("\n")
-    .find((line) => line.includes("retain-deployed-assets.mjs"));
+    .find((line) => line.includes("retain-deployed-assets.ts"));
   assert.ok(invocation, "pages.yml must still run the retention step");
   assert.match(
     invocation.trim(),
-    /^- run: node scripts\/retain-deployed-assets\.mjs$/,
+    /^- run: node scripts\/retain-deployed-assets\.ts$/,
     "the retention step must take its host from CNAME, not an inline URL",
   );
 
@@ -121,7 +121,7 @@ test("the unreachable-host failure explains the domain-move ordering", async () 
     );
     assert.match(
       result.stderr,
-      /Pages only learns a new domain from a deploy/,
+      /must already serve the previous build/,
       "the failure must say why landing the CNAME change first cannot work",
     );
   }));
@@ -151,8 +151,41 @@ test("a live site with a manifest writes the retained list", async () => {
   }));
 });
 
+// esbuild names bundles and chunks name.<8 base32>.js (and their maps
+// name.<8 base32>.js.map), not the 10-hex shape the textual build used; the
+// first esbuild deploy still carries the previous textual build's assets, so
+// both shapes are immutable, while an unhashed source name never is.
+test("esbuild's hashed bundles, chunks, maps and styles are retained", async () => {
+  const kept = [
+    "js/app.FGPQXBTZ.js",
+    "js/app.FGPQXBTZ.js.map",
+    "js/chunk.57EB5M5N.js",
+    "styles.BHU2VMGV.css",
+    "python/webchirp_bridge/rpc.fa6d8dd1e5.py",
+    "js/ui.0123456789.js",
+  ];
+  const assets = Object.fromEntries([...kept, "js/app.js"].map((rel) => [`./${rel}`, `./${rel}`]));
+  const routes = {
+    "/": "{}",
+    "/asset-manifest.json": JSON.stringify({ assets }),
+    ...Object.fromEntries([...kept, "js/app.js"].map((rel) => [`/${rel}`, `served ${rel}`])),
+  };
+  await withSite(routes, (url) => withTempRepo("unused.test", async (dir) => {
+    const result = await run(dir, [url]);
+    assert.equal(result.status, 0, result.stderr);
+    const retained = JSON.parse(
+      await readFile(path.join(dir, "dist", "retained-assets.json"), "utf8"),
+    );
+    assert.deepEqual(Object.keys(retained).sort(), [...kept].sort());
+    assert.equal(
+      await readFile(path.join(dir, "dist", "js", "chunk.57EB5M5N.js"), "utf8"),
+      "served js/chunk.57EB5M5N.js",
+    );
+  }));
+});
+
 // The previous deploy's CHIRP archive is named by its submodule pin rather
-// than a content digest (scripts/build-chirp-bundle.mjs). A cached page from
+// than a content digest (scripts/build-chirp-bundle.ts). A cached page from
 // that deploy boots from it, so it has to be carried forward like a hashed
 // asset -- while a plain, mutable name in the same directory still must not.
 test("the previous pin's CHIRP archive and manifest are retained", async () => {

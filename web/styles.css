@@ -220,7 +220,24 @@ body {
   font-weight: 600;
 }
 
-/* Static per-model pages (web/radios/, built by scripts/build-model-pages.mjs),
+/* The privacy policy (privacy.html) on the about-page shell: it is the one
+   page of that shape long enough to need section headings. */
+.privacy-page h2 {
+  font-size: 1.05rem;
+  margin: 1.4rem 0 0.4rem;
+}
+
+.privacy-effective {
+  margin-top: 0;
+  color: var(--muted);
+  font-size: 0.87rem;
+}
+
+.privacy-page summary {
+  cursor: pointer;
+}
+
+/* Static per-model pages (web/radios/, built by scripts/build-model-pages.ts),
    which reuse the about-page shell above. Only the parts the about page has no
    equivalent for live here: the call to action into the app, the model list and
    the sibling-model footer. */
@@ -725,6 +742,23 @@ body {
   gap: 0.6rem;
 }
 
+/* The group a phone folds away (web/js/ui/toolbar-menu.ts). At this width it
+   has no box of its own: its members are flex items of .toolbar-actions like
+   Load and Export, and the toggle that would show it is hidden. */
+.toolbar-more {
+  display: contents;
+}
+
+.toolbar-more-toggle {
+  display: none;
+}
+
+/* Install leads the row when the toolbar is unfolded, ahead of Load and
+   Export, even though the markup keeps it inside the group a phone folds. */
+.toolbar-more > .toolbar-install {
+  order: -1;
+}
+
 /* Anchor the export choices below their button even when the toolbar wraps. */
 .toolbar-export {
   position: relative;
@@ -1214,24 +1248,31 @@ button:disabled {
 }
 
 /* The toolbar wraps: it carries every channel action now, and on a narrow
-   window the row is wider than the editor pane. */
+   window the row is wider than the editor pane. Its buttons are compact at
+   every width so a phone needs as few lines of it as possible above the
+   grid. */
 .channel-toolbar {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 0.45rem;
-  margin-bottom: 0.6rem;
+  gap: 0.3rem;
+  margin-bottom: 0.5rem;
   flex: 0 0 auto;
   position: relative;
 }
 
-/* The repeater sources travel together so their group label stays with them
-   when the toolbar wraps. */
+/* The repeater group adds no box of its own: its label and buttons flow on
+   the toolbar's line like every other button. As a flex item of its own the
+   group moved to a fresh line whenever it did not fit whole after the
+   channel-plan buttons, leaving those stranded on a short line above it. */
 .channel-toolbar-group {
-  display: flex;
+  display: contents;
+}
+
+.channel-toolbar-lead {
+  display: inline-flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 0.45rem;
+  gap: 0.3rem;
 }
 
 /* Uniform height for every toolbar button, icon-only or labelled. */
@@ -1239,24 +1280,33 @@ button:disabled {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 0.3rem;
-  height: 2.3rem;
-  padding: 0.3rem 0.6rem;
+  gap: 0.25rem;
+  height: 2rem;
+  padding: 0 0.5rem;
+  font-size: 0.85rem;
   line-height: 1;
   white-space: nowrap;
 }
 
 /* The display above is author-level, so it outranks the browser's own
    [hidden] rule. A repeater source that a blank proxy base makes unavailable
-   is hidden exactly that way (web/js/ui/repeater-query.js), and without this
+   is hidden exactly that way (web/js/ui/repeater-query.ts), and without this
    its button would stay on the toolbar doing nothing when clicked. */
 .channel-toolbar button[hidden] {
   display: none;
 }
 
+/* The toolbar's one toggle, Show empty memories, while it is on: held down
+   in the control's pressed colours, with the accent border hover gives. */
+.channel-toolbar button[aria-pressed="true"]:not(:disabled) {
+  background: linear-gradient(180deg, var(--control-active-top) 0%, var(--control-active-bottom) 100%);
+  border-color: var(--accent);
+  color: var(--accent-strong);
+}
+
 /* Icon-only buttons are squares matching the toolbar height. */
 .channel-toolbar button.channel-toolbar-icon {
-  width: 2.3rem;
+  width: 2rem;
   padding: 0;
 }
 
@@ -1265,8 +1315,8 @@ button:disabled {
    button and stay legible in the dark theme, neither of which emoji did. */
 .channel-toolbar-icon svg,
 .channel-bulk-edit svg {
-  width: 1.15rem;
-  height: 1.15rem;
+  width: 1rem;
+  height: 1rem;
   fill: none;
   stroke: currentColor;
   stroke-width: 1.75;
@@ -1277,14 +1327,14 @@ button:disabled {
 /* Names the group of buttons that follows it; not a control itself. */
 .channel-toolbar-label {
   color: var(--muted);
-  font-size: 0.85rem;
+  font-size: 0.8rem;
   white-space: nowrap;
 }
 
 /* Separates the toolbar's action groups. */
 .channel-toolbar-divider {
   width: 1px;
-  height: 1.5rem;
+  height: 1.25rem;
   background: var(--border);
 }
 
@@ -1296,9 +1346,17 @@ button:disabled {
   flex-direction: column;
 }
 
+/* No scroll anchoring: the grid recycles its row elements by position
+   (web/js/ui/channel-table.ts), so after a scroll the spacer above them grows
+   by the rows that left the window and every row element moves down to show
+   a later channel. Anchoring reads that as content inserted above the row it
+   pinned and scrolls down by the same amount, which fires another scroll,
+   which moves the window again: the grid scrolled on by itself until the last
+   channel (issue #262). The spacers already keep the scroll position right. */
 .mem-table-scroll {
   min-height: 0;
   overflow: auto;
+  overflow-anchor: none;
   flex: 1 1 auto;
 }
 
@@ -1342,6 +1400,20 @@ button:disabled {
   margin: 0;
   font-size: 0.92rem;
   line-height: 1.5;
+}
+
+/* The empty state's suggestions are a list: the same text size and leading as
+   the card's paragraphs, with a narrow indent so the bullets stay inside the
+   card's padding instead of the browser's 40px default. */
+.channel-empty-steps {
+  margin: 0;
+  padding-left: 1.1rem;
+  font-size: 0.92rem;
+  line-height: 1.5;
+}
+
+.channel-empty-steps li + li {
+  margin-top: 0.3rem;
 }
 
 .channel-empty-card .channel-empty-hint {
@@ -1580,7 +1652,7 @@ button:disabled {
   line-height: 1.3;
 }
 
-/* Drag-and-drop file loading (web/js/ui/codeplug-io.js). The whole page is the
+/* Drag-and-drop file loading (web/js/ui/codeplug-io.ts). The whole page is the
    drop target, so this only signals that a dragged file will be accepted.
    pointer-events stay off so the overlay appearing under the cursor cannot
    become the drag target and cancel the drag it is announcing. */
@@ -1632,10 +1704,9 @@ button:disabled {
      by overflowing equally at both ends, and overflow past the *start* edge is
      outside the scroll range — so the top of a tall dialog cannot be reached
      at all. flex-start plus the card's auto margins centres it while there is
-     room and keeps its top edge reachable once there is not. The repeater
-     query form clears 1100px on a phone once every label and control stacks,
-     which is what makes this the difference between a usable dialog and one
-     whose Cancel button is off-screen. */
+     room and keeps its top edge reachable once there is not, which is the
+     difference between a usable dialog on a phone and one whose Cancel button
+     is off-screen. */
   align-items: flex-start;
   justify-content: center;
   overflow: auto;
@@ -1777,6 +1848,121 @@ button:disabled {
   padding-top: 0;
 }
 
+/* A field sharing the previous one's row (the range beside "Only working"),
+   built by web/js/ui/repeater-query.ts. The row's own label sits beside the
+   checkbox it follows, so it needs no offset, and a radius is a few digits, so
+   its box is sized for them rather than for the column. */
+#repeater-query-modal .modal-inline-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem 0.5rem;
+}
+
+/* Sized so "Distance (km)" and its box fit beside the checkbox in a 412px
+   phone's control column; a narrower one wraps the box under them. */
+#repeater-query-modal .modal-inline-row .modal-field-label {
+  padding-top: 0;
+  margin-left: 0.5rem;
+}
+
+#repeater-query-modal .modal-inline-row input[type="number"] {
+  width: 4.5rem;
+}
+
+/* The longest form in the app, and on a phone it ran past the bottom of the
+   screen, taking the Query API button with it. Capped at the viewport like the
+   extras editor below: the fields scroll inside the card and the title and the
+   buttons stay put. */
+#repeater-query-modal .modal-card {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100dvh - 2rem);
+}
+
+#repeater-query-modal .modal-grid {
+  overflow-y: auto;
+  /* See #channel-extra-modal .modal-grid. */
+  min-height: 0;
+  /* Room for a focused control's outline, which the scroll box would clip. */
+  padding: 2px;
+}
+
+/* A scroll box gives no sign that it scrolls until it is touched: Android's
+   scrollbar is hidden until then, and a field cut off at the edge reads as the
+   end of the form. The two scrolling forms fade out over their bottom edge
+   while there is more below, and the fade shrinks away over the last stretch
+   of the scroll. A form that fits is not a scroll timeline at all, so the
+   animation does nothing and --scroll-fade keeps its 0px: no fade. A browser
+   without scroll-driven animations shows no fade either, and still scrolls. */
+@property --scroll-fade {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+@keyframes scroll-fade-out {
+  from {
+    --scroll-fade: 2.5rem;
+  }
+
+  to {
+    --scroll-fade: 0px;
+  }
+}
+
+@supports (animation-timeline: scroll()) {
+  #repeater-query-modal .modal-grid,
+  #channel-extra-modal .modal-grid {
+    mask-image: linear-gradient(to bottom, #000 calc(100% - var(--scroll-fade)), transparent);
+    animation: scroll-fade-out linear both;
+    animation-timeline: scroll(self);
+    animation-range: calc(100% - 3rem) 100%;
+  }
+}
+
+/* On a phone the form is longer than the screen whatever the card's size, so
+   the card takes the whole screen rather than floating in a margin of
+   backdrop that only narrows the map and the fields. Cancel is the way out,
+   pinned to the bottom with Query API while the fields scroll between them.
+   The insets keep the title and the buttons clear of a notch or a gesture
+   bar. */
+@media (max-width: 560px) {
+  #repeater-query-modal {
+    padding: 0;
+  }
+
+  #repeater-query-modal .modal-card {
+    width: 100%;
+    height: 100dvh;
+    max-height: none;
+    margin: 0;
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+    padding:
+      calc(1rem + env(safe-area-inset-top, 0px))
+      calc(1rem + env(safe-area-inset-right, 0px))
+      calc(1rem + env(safe-area-inset-bottom, 0px))
+      calc(1rem + env(safe-area-inset-left, 0px));
+  }
+
+  #repeater-query-modal .modal-grid {
+    flex: 1 1 auto;
+  }
+}
+
+/* The RepeaterBook form's Cloudflare Turnstile check (web/js/turnstile.ts):
+   below the map, across both columns, and empty unless Cloudflare asks the
+   user to click. */
+.modal-turnstile {
+  grid-column: 1 / -1;
+}
+
+.modal-turnstile:empty {
+  display: none;
+}
+
 /* A driver decides how many extras a channel has -- anytone_iii publishes
    thirteen -- so this is the one modal whose height is not something the markup
    knows, and the only one that scrolls inside its card rather than inside the
@@ -1850,7 +2036,7 @@ button:disabled {
   color: var(--error-text);
 }
 
-/* The bulk channel editor (web/js/ui/channel-bulk-edit.js). It shares the
+/* The bulk channel editor (web/js/ui/channel-bulk-edit.ts). It shares the
    extras editor's shape -- an unknown number of fields, so the card is capped
    at the viewport and the fields scroll inside it rather than the whole dialog
    scrolling in the overlay -- but scrolls a wrapper rather than one grid,
@@ -1956,15 +2142,15 @@ button:disabled {
 }
 
 /* Latitude and longitude on one row under a single "Coordinates" label
-   (web/js/ui/query-fields.js). Two equal tracks rather than auto: the boxes
+   (web/js/ui/query-fields.ts). Two equal tracks rather than auto: the boxes
    hold the same kind of value and their placeholders are near enough the same
    length, so an uneven split would only read as one of them mattering more.
-   minmax(0, 1fr) for the reason .modal-grid gives -- a bare fr track floors at
+   The trailing auto track is the pair's erase button. minmax(0, 1fr) for the reason .modal-grid gives -- a bare fr track floors at
    the content's min-content width, and a number input's is wide enough to push
    the pair past the column. */
 .modal-coord-row {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr)) auto;
   gap: 0.4rem;
   align-items: center;
 }
@@ -1975,12 +2161,22 @@ button:disabled {
   line-height: 1;
 }
 
-/* The Place name autocomplete (web/js/ui/query-fields.js): a text box with
+/* The Place name autocomplete (web/js/ui/query-fields.ts): a text box with
    a suggestion list that overlays the fields under it. Positioned rather than
    in flow, so a list that appears on a keystroke does not shove Latitude,
    Longitude and the map down the card mid-type. */
 .modal-city-field {
   position: relative;
+}
+
+/* The Place name box and its erase button. Aligned to the top, so the "No
+   matching places" note growing under the box does not pull the button down
+   off the input it belongs to. */
+.modal-city-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 0.4rem;
+  align-items: start;
 }
 
 .modal-city-suggestions {
@@ -2026,14 +2222,22 @@ button:disabled {
   color: #fff;
 }
 
+/* The name is what the user is matching against, so it keeps its full width
+   and the region and country after it give way first: on a phone the box is
+   narrow enough that sharing the shortfall cut every name to a few letters.
+   Only a name too long for the whole row is truncated. */
 .modal-city-name {
+  flex: 0 0 auto;
+  max-width: 100%;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
 .modal-city-context {
-  flex: 0 1 auto;
+  flex: 1 1 0;
+  min-width: 0;
+  text-align: right;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2060,27 +2264,27 @@ button:disabled {
 }
 
 /* Static OSM preview of the coordinates the repeater-query modal currently
-   holds, with the search radius drawn on it (web/js/ui/query-fields.js). It
-   spans both grid columns and is pushed right, so it lines up under the values
-   it previews rather than under their labels, and it carries no label of its
-   own — the map is the label. */
+   holds, with the search radius drawn on it (web/js/ui/query-fields.ts). It
+   spans both grid columns, centred, and carries no label of its own — the map
+   is the label. Pushed right under the values it was clipped on a phone, where
+   the grid's overlay scrollbar sits on the right edge of the column. */
 .modal-map-preview {
   grid-column: 1 / -1;
-  /* A definite width, not min(100%, 320px): the second track is 1fr, so while
-     it is still being sized from its content a percentage here has nothing to
-     resolve against and the item collapses to its min-content width (the
-     attribution line). justify-self does the right-alignment that margin-left:
-     auto would, without needing a width the track cannot supply yet. */
-  justify-self: end;
-  width: 320px;
-  max-width: 100%;
+  /* As wide as the grid area, never wider, up to 320px. The percentage is
+     resolved against the area both tracks make up once they are sized, and
+     every track is floored at 0 (see .modal-grid), so the map's content cannot
+     push the area past the card. A centred item without a width would shrink
+     to its min-content width, the attribution line. */
+  justify-self: center;
+  width: 100%;
+  max-width: 320px;
   border: 1px solid var(--border);
   border-radius: 6px;
   overflow: hidden;
 }
 
 /* Square, so the range circle has the same room in both directions.
-   web/js/ui/query-fields.js measures the container and renders the tile grid
+   web/js/ui/query-fields.ts measures the container and renders the tile grid
    at that pixel size; the aspect ratio is what it measures against before the
    first render. The stand-in shown before a position is entered is the same
    square, so the block never changes size and the first render already
@@ -2169,6 +2373,18 @@ button:disabled {
   display: flex;
   justify-content: flex-end;
   gap: 0.5rem;
+}
+
+/* A data source's credit, at the left end of the button row. */
+.modal-attribution {
+  margin-right: auto;
+  align-self: center;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+.modal-attribution:hover {
+  color: var(--accent);
 }
 
 .debug-output-panel {
@@ -2261,7 +2477,7 @@ button:disabled {
    grid across the pane, and auto table layout hands that slack back to every
    column in proportion, which put it straight back between each value and the
    divider to its right -- the columns fitInputColumnWidths()
-   (web/js/ui/channel-table.js) had just measured. So the grid now ends where
+   (web/js/ui/channel-table.ts) had just measured. So the grid now ends where
    its contents end, and a window wider than the channel list simply shows
    page behind it. */
 #mem-table {
@@ -2326,13 +2542,13 @@ button:disabled {
    paragraph, not a working limit: it only ever binds on a free-text column,
    because a name is bounded by the driver's own valid_name_length (16
    characters at the most, across every real driver) and a frequency by the ten
-   digits normalizeValue() writes. So it is set well clear of what the repeater
+   digits a CHIRP frequency is written with. So it is set well clear of what the repeater
    directories actually produce -- an RSGB query returns comments like
    "KIDDERMINSTER | IO82 | ~3.6 km", 23 to 32 characters -- and a value past it
    still scrolls inside the input.
 
    Note what this does *not* see: the grid is virtualized (see
-   web/js/ui/channel-table.js), so the browser is measuring the rows currently in
+   web/js/ui/channel-table.ts), so the browser is measuring the rows currently in
    the DOM, not the whole channel list. Columns therefore track what is on
    screen. */
 @supports (field-sizing: content) {
@@ -2377,7 +2593,7 @@ button:disabled {
    so they must ask for no more than their own contents: a select is already as
    wide as the widest option its driver publishes, and an input is sized by the
    size attribute columnCharBudget() derives from the column metadata in
-   web/js/ui/channel-table.js. A blanket min-width here flattened all of that to
+   web/js/ui/channel-table.ts. A blanket min-width here flattened all of that to
    one width, so a two-character Duplex or Skip column was as wide as a
    frequency and the desktop grid scrolled sideways for space it was not using.
    Keep the auto-indexed Location column compact. */
@@ -2417,7 +2633,7 @@ button:disabled {
 }
 
 /* The Extra column's cell: a button rather than an editor, because the fields
-   behind it are per-driver and per-channel (web/js/ui/channel-extra.js). Sized to its
+   behind it are per-driver and per-channel (web/js/ui/channel-extra.ts). Sized to its
    label so the column stays the narrowest one in the grid. */
 #mem-table .channel-extra-button {
   padding: 0.05rem 0.4rem;
@@ -2474,7 +2690,7 @@ button:disabled {
 /* Static OSM context map for repeater channels (issue #57): a channel named
    after a callsign marks its Location cell, hover looks the callsign up and
    shows the tooltip map on desktop, tap opens the modal map on touch devices
-   (web/js/ui/repeater-map.js). The mark says the cell is worth hovering, not
+   (web/js/ui/repeater-map.ts). The mark says the cell is worth hovering, not
    that a map exists -- only the lookup can answer that. */
 #mem-table .channel-location-button.has-callsign {
   text-decoration: underline dotted;
@@ -2537,10 +2753,10 @@ button:disabled {
 }
 
 /* The search radius a repeater query will use, drawn around the marker.
-   web/js/ui/static-map-view.js sizes it in pixels from the ground radius; the
+   web/js/ui/static-map-view.ts sizes it in pixels from the ground radius; the
    fill is faint enough to read the map through. */
 /* One repeater the current filters would return, on the query modal's preview
-   map (web/js/ui/static-map-view.js). A square, not a dot, because that is what
+   map (web/js/ui/static-map-view.ts). A square, not a dot, because that is what
    many of these positions honestly are: a directory that publishes only a
    4-character locator places a station within a box, and a dot would present
    that guess as a survey. Small enough that a dense city stays readable as a
@@ -2639,7 +2855,7 @@ button:disabled {
   aspect-ratio: 1 / 1;
 }
 
-/* Stand-ins for the rows the grid keeps out of the DOM (see channel-table.js):
+/* Stand-ins for the rows the grid keeps out of the DOM (see web/js/ui/channel-table.ts):
    pure height, no box of their own. */
 #mem-table tbody tr.mem-row-spacer td {
   padding: 0;
@@ -2652,8 +2868,43 @@ button:disabled {
   background: var(--selected-bg);
 }
 
+/* A memory with no channel in it, listed by Show empty memories
+   (web/js/ui/channel-table.ts): its number muted until hovered. Clicking it
+   adds a channel there, so it keeps the selection handle's hover. */
+#mem-table tbody tr.is-empty-memory .channel-location-button {
+  color: var(--muted);
+}
+
+#mem-table tbody tr.is-unreadable-memory .channel-location-button,
+#mem-table tbody tr.is-unreadable-memory .channel-location-button:hover {
+  color: var(--muted);
+  text-decoration: none;
+  cursor: default;
+}
+
+/* An empty memory has no driver settings to edit. Hidden without giving up
+   its box: the window lays every line out at one measured height. */
+#mem-table tbody tr.is-empty-memory .channel-extra-button {
+  visibility: hidden;
+}
+
+/* An empty memory the driver could not read: locked, and shaded so it does
+   not pass for a free slot. */
+#mem-table tbody tr.is-unreadable-memory td {
+  background: var(--surface-muted);
+}
+
 #mem-table td.is-invalid {
   background: var(--error-bg);
+}
+
+/* A committed value the runtime has not answered for yet (submitRowEdits in
+   web/js/ui/channel-table.ts): shown as typed, dimmed and italic until the
+   radio's rules have been applied to it. The editor stays usable. */
+#mem-table td.is-pending input,
+#mem-table td.is-pending select {
+  font-style: italic;
+  opacity: 0.6;
 }
 
 #mem-table td input:focus {
@@ -2687,13 +2938,69 @@ button:disabled {
     overflow: visible;
   }
 
+  /* One row: the title on the left, Load, Export and the fold's toggle on the
+     right. .toolbar-actions dissolves so its members, the fold included, are
+     the header's own flex items: the fold can then wrap onto a full-width line
+     of its own. The title's zero basis keeps it from pushing Load and Export
+     onto that line; it gives up width first, letting the version line wrap. */
   .toolbar {
     flex-wrap: wrap;
-    gap: 0.5rem;
+    gap: 0.5rem 0.4rem;
+    padding: 0.6rem 0.75rem;
+  }
+
+  .toolbar-title {
+    flex: 1 1 0;
+    min-width: 0;
+  }
+
+  /* The title may be narrower than the name and the Offline badge together,
+     so the badge drops under the name rather than running into Load. */
+  .toolbar-heading {
+    flex-wrap: wrap;
+    row-gap: 0.2rem;
   }
 
   .toolbar-actions {
+    display: contents;
+  }
+
+  /* Export sits at the right edge now, so its choices open leftwards. */
+  .toolbar-export-menu {
+    left: auto;
+    right: 0;
+  }
+
+  .toolbar-more-toggle {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 2.75rem;
+    padding: 0;
+  }
+
+  .toolbar-more-toggle svg {
+    width: 1.25rem;
+    height: 1.25rem;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 2;
+    stroke-linecap: round;
+  }
+
+  /* Unfolded, the group is a row of its own under the title, pushing the
+     page down rather than covering it. */
+  .toolbar-more {
+    display: none;
+    flex: 1 1 100%;
     flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem;
+    padding-top: 0.1rem;
+  }
+
+  .toolbar-more.is-open {
+    display: flex;
   }
 
   /* Stack sidebar above the editor; let both size to content and the page scroll. */
@@ -2725,25 +3032,33 @@ button:disabled {
   }
 
   /* Serial Bridge disclosure becomes collapsible on mobile so the channel list
-     isn't pushed down the page. */
+     isn't pushed down the page. Its triangle sits left of the label and turns
+     like Debug Output's (.debug-toggle-icon). */
   .left-panel-summary {
     pointer-events: auto;
     cursor: pointer;
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    gap: 0.5rem;
+    gap: 0.35rem;
     margin-bottom: 0.4rem;
     min-height: 2.75rem;
+    user-select: none;
   }
 
-  .left-panel-summary::after {
-    content: "\25BE";
-    color: var(--muted);
+  .left-panel-summary:hover {
+    color: var(--accent);
   }
 
-  .serial-bridge:not([open]) .left-panel-summary::after {
+  .left-panel-summary::before {
     content: "\25B8";
+    display: inline-block;
+    font-size: 1rem;
+    line-height: 1;
+    transition: transform 120ms ease;
+  }
+
+  .serial-bridge[open] .left-panel-summary::before {
+    transform: rotate(90deg);
   }
 
   /* The natural-width, horizontally-scrolling table now applies at all
@@ -2761,16 +3076,9 @@ button:disabled {
   .left-panel button,
   .left-panel select,
   .serial-actions button,
-  .channel-toolbar button,
   .modal-actions button,
   .debug-header-actions button {
     min-height: 2.75rem;
-  }
-
-  /* Keep the emoji-only buttons square at the larger touch-target height. */
-  .channel-toolbar button.channel-toolbar-icon {
-    min-width: 2.75rem;
-    width: 2.75rem;
   }
 
   #debug-output {
@@ -2876,7 +3184,7 @@ button:disabled {
   }
 }
 
-/* Custom tooltip bubble (web/js/tooltip.js): replaces native title tooltips
+/* Custom tooltip bubble (web/js/tooltip.ts): replaces native title tooltips
    so every tooltip appears after the same 400ms delay. Sits above modals. */
 .app-tooltip {
   position: fixed;
@@ -2892,4 +3200,110 @@ button:disabled {
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.18);
   pointer-events: none;
   white-space: pre-line;
+}
+
+/* Analytics consent banner (web/js/consent-banner.ts). Built by the analytics
+   module on the production host only, on every page that loads it. Floating
+   and small so the app stays usable behind it; it never blocks the page,
+   because nothing about the app depends on the answer. Above the modals and
+   the unsupported-browser overlay (70), so it can be answered from behind
+   them; below the drag feedback (80) and tooltips (100). */
+.consent-banner {
+  position: fixed;
+  left: 50%;
+  bottom: 1rem;
+  z-index: 75;
+  box-sizing: border-box;
+  width: min(36rem, calc(100vw - 2rem));
+  transform: translateX(-50%);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem 1rem;
+  padding: 0.75rem 0.9rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: 0 10px 24px var(--shadow-color);
+  font-size: 0.85rem;
+  line-height: 1.4;
+}
+
+.consent-banner-body {
+  display: flex;
+  flex: 1 1 20rem;
+  align-items: center;
+  gap: 0.75rem;
+}
+
+.consent-banner-icon {
+  flex: 0 0 auto;
+  font-size: 2.5rem;
+  line-height: 1;
+}
+
+.consent-banner-text {
+  flex: 1 1 auto;
+  margin: 0;
+}
+
+.consent-banner-text a {
+  color: var(--accent);
+}
+
+.consent-banner-actions {
+  display: flex;
+  flex: 0 0 auto;
+  gap: 0.5rem;
+  margin-left: auto;
+}
+
+/* Accept and Decline share one class and one size: neither may stand out. */
+.consent-banner-button {
+  min-width: 6rem;
+}
+
+/* "Cookie settings" and the "Privacy Policy" link: quiet text controls in
+   each page's footer, styled alike so the link and the button read as one
+   row. Never given a display value, so the hidden attribute the button ships
+   with keeps working. */
+.footer-link-button,
+.footer-link {
+  border: none;
+  background: none;
+  padding: 0.25rem 0.1rem;
+  color: var(--accent);
+  font-size: 0.85rem;
+  text-decoration: underline;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.about-footer {
+  margin-top: 0.9rem;
+  text-align: center;
+}
+
+/* Phones, and the Android app, which shows exactly these pages: a full-width
+   strip along the bottom edge with thumb-sized buttons sharing the row. */
+@media (max-width: 560px) {
+  .consent-banner {
+    left: 0;
+    bottom: 0;
+    width: 100%;
+    transform: none;
+    border-width: 1px 0 0;
+    border-radius: 0;
+    padding-bottom: calc(0.75rem + env(safe-area-inset-bottom, 0px));
+  }
+
+  .consent-banner-actions {
+    width: 100%;
+  }
+
+  .consent-banner-button {
+    flex: 1 1 0;
+    min-height: 2.75rem;
+  }
 }

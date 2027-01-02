@@ -1,10 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { initAnalytics } from "../../web/js/analytics.js";
-import { bindInstallPrompt } from "../../web/js/install-prompt.js";
-import { createInstallButton } from "../../web/js/ui/install-button.js";
-import { FakeElement } from "../support/fake-dom.mjs";
+import { CONSENT_KEY, initAnalytics } from "../../web/js/analytics.ts";
+import { ANDROID_APP_LAUNCH_PARAMS } from "../../web/js/android-app.ts";
+import { bindInstallPrompt } from "../../web/js/install-prompt.ts";
+import { createInstallButton } from "../../web/js/ui/install-button.ts";
+import { installIndexPage } from "../support/index-page.mjs";
+import { dispatch } from "../support/ui-interactions.mjs";
 import { makeWindow } from "../support/fake-window.mjs";
 
 // The button's whole job is to be visible at the right moments: an install
@@ -13,11 +15,12 @@ import { makeWindow } from "../support/fake-window.mjs";
 // tapped. Neither shows up in a page load — beforeinstallprompt fires only on a
 // device the app is installable on — so it is pinned here.
 
-// The two members web/js/ui/install-button.js reads off ctx. A full UI harness
+// The two members web/js/ui/install-button.ts reads off ctx. A full UI harness
 // would only add the rest of the app to a module that touches one element.
 function makeContext() {
-  const installAppEl = new FakeElement("button", null, "install-app");
-  installAppEl.hidden = true;
+  const { document } = installIndexPage();
+  // index.html ships the button hidden until an install is on offer.
+  const installAppEl = document.querySelector("#install-app");
   const debug = [];
   return {
     installAppEl,
@@ -68,6 +71,18 @@ test("the button appears once the browser parks an install", () => {
   assert.equal(installAppEl.hidden, false);
 });
 
+// The Android app is the installed copy, so an Install button inside it would
+// offer to install the site a second time.
+test("the button stays hidden inside the Android app", () => {
+  const win = makeWindow({ search: `?${new URLSearchParams(ANDROID_APP_LAUNCH_PARAMS)}` });
+  bindInstallPrompt(win);
+  const { installAppEl, ctx } = makeContext();
+  createInstallButton(ctx).bindEvents();
+
+  win.dispatch("beforeinstallprompt", fakePromptEvent());
+  assert.equal(installAppEl.hidden, true);
+});
+
 test("an install offered before the UI booted is still shown", () => {
   const win = makeWindow();
   bindInstallPrompt(win);
@@ -82,16 +97,19 @@ test("an install offered before the UI booted is still shown", () => {
 
 test("a tap raises the prompt, reports the click and retires the button", async () => {
   const win = makeWindow();
+  // A visitor who accepted analytics, or the click is held for an answer
+  // rather than reported (tests/channels/analytics-consent.mjs).
+  win.localStorage.setItem(CONSENT_KEY, "granted");
   initAnalytics(win);
   bindInstallPrompt(win);
   const { installAppEl, debug, ctx } = makeContext();
   createInstallButton(ctx).bindEvents();
   win.dispatch("beforeinstallprompt", fakePromptEvent("accepted"));
 
-  await installAppEl.dispatch("click");
+  await dispatch(installAppEl, "click");
 
   // The click is this button's half of the funnel; the answer arrives
-  // separately as pwa_install_choice from web/js/analytics.js.
+  // separately as pwa_install_choice from web/js/analytics.ts.
   assert.equal(trackedEvents(win, "pwa_install_clicked").length, 1);
   // The event is spent, so the offer is gone: a still-visible button would do
   // nothing on a second tap.
@@ -126,7 +144,7 @@ test("a browser that refuses the prompt says why in the debug panel", async () =
     },
   });
 
-  await installAppEl.dispatch("click");
+  await dispatch(installAppEl, "click");
 
   // The button vanishing with nothing installed is the whole user-visible
   // symptom, so the panel has to carry the actual exception.

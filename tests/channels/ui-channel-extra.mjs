@@ -4,16 +4,19 @@ import path from "node:path";
 import test from "node:test";
 
 import { repoRoot } from "../support/repo-paths.mjs";
+import { installIndexPage } from "../support/index-page.mjs";
 import {
   channelRows,
-  closeVivifiedModals,
+  dispatch,
+  domEvent,
   flushMicrotasks,
-  installFakeDom,
   keydownEvent,
-} from "../support/fake-dom.mjs";
+  selectRadioBySearch,
+  setInputFiles,
+} from "../support/ui-interactions.mjs";
 import { withRadioSessions } from "../support/fake-runtime-api.mjs";
 
-// The grid's Extra column and the modal behind it (web/js/ui/channel-extra.js).
+// The grid's Extra column and the modal behind it (web/js/ui/channel-extra.ts).
 // Driven through createUiController rather than the module alone, because the
 // column only exists when the loaded rows carry driver extras, and that is the
 // grid's decision, not the modal's.
@@ -29,6 +32,17 @@ const RADIO = {
   module: "h777",
   className: "H777Radio",
   key: "h777:H777Radio",
+  isLiveRadio: false,
+};
+
+// A second driver to switch to. Its extras share none of RADIO's names, which
+// is what makes a save carried across the switch a silent loss at upload.
+const OTHER_RADIO = {
+  vendor: "Acme",
+  model: "Other",
+  module: "acme",
+  className: "AcmeRadio",
+  key: "acme:AcmeRadio",
   isLiveRadio: false,
 };
 
@@ -76,12 +90,12 @@ const IMAGE_ROWS = [
 ];
 
 async function boot({ rows = IMAGE_ROWS, getChannelExtra } = {}) {
-  const { document } = installFakeDom();
-  const { createUiController } = await import("../../web/js/ui.js");
+  const { document } = installIndexPage();
+  const { createUiController } = await import("../../web/js/ui.ts");
   const ui = createUiController();
   const calls = [];
   ui.setRuntimeApi(withRadioSessions({
-    listRadios: async () => ({ radios: [RADIO] }),
+    listRadios: async () => ({ radios: [RADIO, OTHER_RADIO] }),
     getRuntimeInfo: async () => ({ chirpRevision: "test-revision" }),
     getDefaultSchema: async () => ({ headers: HEADERS }),
     getRadioMetadata: async () => ({ headers: HEADERS, columns: {} }),
@@ -105,18 +119,17 @@ async function boot({ rows = IMAGE_ROWS, getChannelExtra } = {}) {
     },
   }));
   await ui.init(true);
-  closeVivifiedModals(document);
 
   // The binary import path, which is what a dropped or picked .img runs
   // through. Reusable: loading a second image is how the editor's rows get
   // replaced wholesale, which a modal left open has to survive.
   async function loadImage() {
     const imgInput = document.querySelector("#codeplug-file");
-    imgInput.files = [{
+    setInputFiles(imgInput, [{
       name: "codeplug.img",
       arrayBuffer: async () => Uint8Array.from([1, 2, 3, 4]).buffer,
-    }];
-    imgInput.dispatchEvent({ type: "change" });
+    }]);
+    imgInput.dispatchEvent(domEvent({ type: "change" }));
     await flushMicrotasks();
   }
   await loadImage();
@@ -126,22 +139,16 @@ async function boot({ rows = IMAGE_ROWS, getChannelExtra } = {}) {
 }
 
 function headerLabels(document) {
-  return document.querySelector("#mem-table thead").children[0].children.map((th) => th.textContent);
+  return Array.from(document.querySelector("#mem-table thead").children[0].children).map((th) => th.textContent);
 }
 
-// Clicks a row's Extra button. Cell events are delegated to the tbody, so
-// dispatch there with the button as the target, as bubbling would.
+// Clicks a row's Extra button. The click bubbles to the tbody, where the grid
+// delegates cell events.
 async function openExtraModal(document, rowIdx) {
-  const tbody = document.querySelector("#mem-table tbody");
   const row = channelRows(document)[rowIdx];
   const button = row.querySelector(".channel-extra-button");
   assert.ok(button, `row ${rowIdx} has no Extra button`);
-  tbody.dispatchEvent({
-    type: "click",
-    target: button,
-    preventDefault() {},
-    stopPropagation() {},
-  });
+  button.dispatchEvent(domEvent({ type: "click" }));
   await flushMicrotasks();
   return button;
 }
@@ -155,7 +162,7 @@ function controlFor(document, name) {
 }
 
 async function submitModal(document) {
-  await document.querySelector("#channel-extra-form").dispatch("submit");
+  await dispatch(document.querySelector("#channel-extra-form"), "submit");
   await flushMicrotasks();
 }
 
@@ -291,6 +298,30 @@ test("a save is refused once the channel list has been replaced under it", async
   );
 });
 
+test("a save is refused once another radio has been selected under it", async () => {
+  const { document, rows } = await boot();
+  await openExtraModal(document, 0);
+  controlFor(document, "scode").value = "2";
+  // Choosing another radio keeps the rows and leaves this modal open, but the
+  // fields on screen are the first driver's: stored, their names would be
+  // skipped at upload by a driver that does not have them.
+  selectRadioBySearch(document, "Acme Other");
+  await flushMicrotasks();
+  assert.ok(rows().length > 0, "a radio switch keeps the channel list");
+  await submitModal(document);
+
+  assert.equal(modalIsOpen(document), false);
+  assert.deepEqual(
+    rows()[0].__extra,
+    { bcl: false, scode: "3" },
+    "the old driver's values must not be stored on the row",
+  );
+  assert.match(
+    document.querySelector("#debug-output").value,
+    /selected radio changed while the extra settings were open/,
+  );
+});
+
 test("an integer typed in exponential notation is read whole", async () => {
   const { document, rows } = await boot({
     getChannelExtra: async () => ({
@@ -330,7 +361,7 @@ test("a fraction that rounds to a whole number is rejected too", async () => {
   // a genuine 1 and "1.0000000000000000001" as the same. An isInteger check on
   // that result accepts both, and the channel silently takes a VOX level the
   // user did not type. The rule has to read the digits instead
-  // (denotesInteger, web/js/ui/setting-values.js).
+  // (denotesInteger, web/js/ui/setting-values.ts).
   for (const typed of [".99999999999999999", "1.0000000000000000001"]) {
     const { document, rows } = await boot({
       getChannelExtra: async () => ({
@@ -356,11 +387,11 @@ test("focus enters the dialog on open and returns to the button on close", async
     getChannelExtra: async () => ({ available: false, message: "No extra settings.", fields: [] }),
   });
   const button = await openExtraModal(document, 0);
-  assert.equal(document.querySelector("#channel-extra-cancel").focused, true);
+  assert.equal(document.activeElement, document.querySelector("#channel-extra-cancel"));
 
-  button.focused = false;
-  document.querySelector("#channel-extra-cancel").dispatchEvent({ type: "click" });
-  assert.equal(button.focused, true, "focus should go back to the button that opened it");
+  assert.notEqual(document.activeElement, button, "focus has left the button for the dialog");
+  document.querySelector("#channel-extra-cancel").dispatchEvent(domEvent({ type: "click" }));
+  assert.equal(document.activeElement, button, "focus should go back to the button that opened it");
 });
 
 test("an out-of-range value is reported and blocks the save", async () => {
@@ -386,6 +417,33 @@ test("an out-of-range value is reported and blocks the save", async () => {
     undefined,
     "nothing should have been written",
   );
+});
+
+test("a read-only extra the driver reports out of range does not block saving the others", async () => {
+  // Issue #370: the save validated every field before skipping the immutable
+  // ones, so a disabled field the user cannot change -- unset, or outside its
+  // own bounds -- refused the edit to every other field.
+  const { document, rows } = await boot({
+    getChannelExtra: async () => ({
+      available: true,
+      message: "",
+      fields: [
+        EXTRA_FIELDS[0],
+        { name: "voxunset", label: "VOX delay", type: "integer", min: 0, max: 5, mutable: false, current: null },
+        { name: "voxlevel", label: "VOX level", type: "integer", min: 0, max: 5, mutable: false, current: 9 },
+      ],
+    }),
+  });
+  await openExtraModal(document, 0);
+  assert.equal(controlFor(document, "voxlevel").disabled, true);
+  controlFor(document, "bcl").checked = true;
+  await submitModal(document);
+
+  assert.equal(modalIsOpen(document), false, "the save went through");
+  assert.equal(document.querySelector("#channel-extra-grid .is-invalid"), null, "no read-only field is flagged");
+  assert.equal(rows()[0].__extra.bcl, true);
+  assert.equal("voxunset" in rows()[0].__extra, false);
+  assert.equal("voxlevel" in rows()[0].__extra, false);
 });
 
 test("a driver with nothing to offer says so instead of showing an empty form", async () => {
@@ -415,13 +473,13 @@ test("Escape closes the editor without touching the row", async () => {
   const { document, rows } = await boot();
   const button = await openExtraModal(document, 0);
   controlFor(document, "scode").value = "2";
-  button.focused = false;
+  assert.notEqual(document.activeElement, button, "focus has left the button for the dialog");
 
   document.dispatchEvent(keydownEvent("Escape"));
   assert.equal(modalIsOpen(document), false);
   assert.deepEqual(rows()[0].__extra, { bcl: false, scode: "3" });
   assert.equal(
-    button.focused,
+    document.activeElement === button,
     true,
     "Escape should hand the keyboard back to the button too",
   );
@@ -462,8 +520,8 @@ test("a response for a channel the user has left behind is discarded", async () 
   );
 });
 
-// Layout is the browser's own and cannot be checked headlessly -- the fake DOM
-// has no layout at all -- so what is asserted here is the stylesheet rule that
+// Layout is the browser's own and cannot be checked headlessly -- jsdom does
+// no layout at all -- so what is asserted here is the stylesheet rule that
 // produces it, in the same spirit as the sticky-header test in
 // tests/channels/ui-column-widths.mjs. This one earns its keep: Extra is the
 // eighteenth of eighteen columns, so without the pin it sits past the right

@@ -2,12 +2,12 @@
 // Pyodide.
 //
 // rpc_dispatch (web/python/webchirp_bridge/rpc.py) answers a failed call with
-// an error envelope, and unwrapRpcEnvelope (web/js/rpc-dispatch.mjs) turns it
+// an error envelope, and unwrapRpcEnvelope (web/js/rpc-dispatch.ts) turns it
 // into a RuntimeCallError. The helpers here go through that same unwrap, so a
-// fake-DOM or classifier test holds exactly the error the real dispatcher
+// headless UI or classifier test holds exactly the error the real dispatcher
 // would have thrown -- and a change to the envelope's shape breaks them too.
 
-import { unwrapRpcEnvelope } from "../../web/js/rpc-dispatch.mjs";
+import { unwrapRpcEnvelope } from "../../web/js/rpc-dispatch.ts";
 
 // The bases rpc_error_envelope sends for the classes the tests use, nearest
 // first, as Python's MRO lists them (object left out). The chirp.errors ones
@@ -29,20 +29,28 @@ export const PYTHON_BASES = Object.freeze({
   RuntimeUnsupportedError: ["RadioError", ...EXCEPTION_BASES],
   ImageDetectionError: ["RuntimeUnsupportedError", "RadioError", ...EXCEPTION_BASES],
   RuntimePreconditionError: ["RuntimeUnsupportedError", "RadioError", ...EXCEPTION_BASES],
+  SettingsRefusedError: ["RuntimePreconditionError", "RuntimeUnsupportedError", "RadioError", ...EXCEPTION_BASES],
   JsException: ["JsProxy", ...EXCEPTION_BASES],
+  Exception: ["BaseException"],
   ValueError: EXCEPTION_BASES,
+  TypeError: EXCEPTION_BASES,
+  AttributeError: EXCEPTION_BASES,
 });
+
+// The classes above that Python itself defines, which the envelope names under
+// the module "builtins".
+const BUILTIN_TYPES = new Set(["Exception", "ValueError", "TypeError", "AttributeError"]);
 
 // The module each class is defined in, which is what the traceback's last
 // line and the envelope's module field name.
 function defaultModule(type) {
-  if (/^Runtime|^ImageDetectionError$/.test(type)) {
+  if (/^Runtime|^ImageDetectionError$|^SettingsRefusedError$/.test(type)) {
     return "webchirp_bridge.runtime_errors";
   }
   if (type === "JsException") {
     return "pyodide.ffi";
   }
-  if (type === "ValueError") {
+  if (BUILTIN_TYPES.has(type)) {
     return "builtins";
   }
   return "chirp.errors";
@@ -64,7 +72,11 @@ export function pythonTraceback(type, message, module = defaultModule(type), fil
 }
 
 // The error envelope rpc_error_envelope would build for one exception.
-export function errorEnvelope(type, message, { module, bases, traceback, causes = [], js = null } = {}) {
+export function errorEnvelope(
+  type,
+  message,
+  { module, bases, traceback, causes = [], origin = null, js = null, details = null } = {},
+) {
   const resolvedModule = module ?? defaultModule(type);
   return {
     type,
@@ -73,7 +85,9 @@ export function errorEnvelope(type, message, { module, bases, traceback, causes 
     message,
     traceback: traceback ?? pythonTraceback(type, message, resolvedModule),
     causes,
+    origin,
     js,
+    details,
   };
 }
 

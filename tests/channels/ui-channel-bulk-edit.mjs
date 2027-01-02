@@ -4,20 +4,22 @@ import path from "node:path";
 import test from "node:test";
 
 import { repoRoot } from "../support/repo-paths.mjs";
+import { installIndexPage } from "../support/index-page.mjs";
 import {
   channelRows,
-  closeVivifiedModals,
   clickLocationButton,
   createDeferred,
+  dispatch,
+  domEvent,
   flushMicrotasks,
-  installFakeDom,
   keydownEvent,
   selectRadioBySearch,
+  setInputFiles,
   tableNames,
-} from "../support/fake-dom.mjs";
-import { withRadioSessions } from "../support/fake-runtime-api.mjs";
+} from "../support/ui-interactions.mjs";
+import { fakeRowCheck, withRadioSessions } from "../support/fake-runtime-api.mjs";
 
-// The bulk channel editor (web/js/ui/channel-bulk-edit.js): the toolbar control
+// The bulk channel editor (web/js/ui/channel-bulk-edit.ts): the toolbar control
 // that follows the grid selection, and the modal behind it.
 //
 // Driven through createUiController rather than the module alone, because the
@@ -126,12 +128,40 @@ const IMAGE_ROWS = [
   },
 ];
 
-async function boot({ rows = IMAGE_ROWS, getChannelExtra, radios = [RADIO], uploadIssues = [] } = {}) {
-  const { document } = installFakeDom();
-  const { createUiController } = await import("../../web/js/ui.js");
+// The runtime's answer for this driver's Frequency column: a frequency outside
+// its bands keeps the previous value and is refused, with the note the cell
+// shows on hover. The rule is the runtime's own
+// (tests/channels/row-normalization.mjs); this gives its answer.
+const FREQUENCY_REFUSAL = "Outside the radio's bands; kept the previous value";
+
+function frequencyVerdict(column, value, previous) {
+  if (column === "Frequency") {
+    const hz = Math.round(Number.parseFloat(value) * 1_000_000);
+    if (!COLUMNS.Frequency.bands.some(([lo, hi]) => hz >= lo && hz < hi)) {
+      return { value: String(previous ?? ""), accepted: false, note: FREQUENCY_REFUSAL };
+    }
+  }
+  return { value, accepted: true };
+}
+
+// rowFindings(row) is what the driver says about a row once the bulk edit's
+// values are in it, as the runtime's per-row check would report it.
+// heldRowChecks holds every row check until the test calls rowCheck.release().
+async function boot({
+  rows = IMAGE_ROWS,
+  getChannelExtra,
+  radios = [RADIO],
+  uploadIssues = [],
+  rowFindings = () => ({ issues: [], warnings: [] }),
+  heldRowChecks = false,
+} = {}) {
+  const { document } = installIndexPage();
+  const { createUiController } = await import("../../web/js/ui.ts");
   const ui = createUiController();
   const extraCalls = [];
+  const rowCheck = fakeRowCheck({ verdict: frequencyVerdict, findings: rowFindings, held: heldRowChecks });
   ui.setRuntimeApi(withRadioSessions({
+    normalizeAndValidateRows: rowCheck.normalizeAndValidateRows,
     listRadios: async () => ({ radios }),
     getRuntimeInfo: async () => ({ chirpRevision: "test-revision" }),
     getDefaultSchema: async () => ({ headers: HEADERS }),
@@ -152,7 +182,7 @@ async function boot({ rows = IMAGE_ROWS, getChannelExtra, radios = [RADIO], uplo
     }),
     // The upload preflight, which is what marks cells invalid. Only interesting
     // when a test asks for issues; the early return in uploadToRadio
-    // (web/js/ui/serial-actions.js) means a blocked upload never reaches the
+    // (web/js/ui/serial-actions.ts) means a blocked upload never reaches the
     // serial port, so driving it needs no connection.
     validateRowsForUpload: async () => ({ valid: uploadIssues.length === 0, issues: uploadIssues, warnings: [] }),
     validateRadioSettings: async () => ({ valid: true, issues: [], settings: [] }),
@@ -164,7 +194,6 @@ async function boot({ rows = IMAGE_ROWS, getChannelExtra, radios = [RADIO], uplo
     },
   }));
   await ui.init(true);
-  closeVivifiedModals(document);
 
   // Every row the grid holds, captured at load time. The controller only
   // exposes selectedRowsForOperations(), which answers with the selection once
@@ -180,11 +209,11 @@ async function boot({ rows = IMAGE_ROWS, getChannelExtra, radios = [RADIO], uplo
   // replaced wholesale, which a modal left open has to survive.
   async function loadImage() {
     const imgInput = document.querySelector("#codeplug-file");
-    imgInput.files = [{
+    setInputFiles(imgInput, [{
       name: "codeplug.img",
       arrayBuffer: async () => Uint8Array.from([1, 2, 3, 4]).buffer,
-    }];
-    imgInput.dispatchEvent({ type: "change" });
+    }]);
+    imgInput.dispatchEvent(domEvent({ type: "change" }));
     await flushMicrotasks();
     loadedRows = ui.selectedRowsForOperations();
   }
@@ -193,16 +222,16 @@ async function boot({ rows = IMAGE_ROWS, getChannelExtra, radios = [RADIO], uplo
   // Runs the upload far enough to highlight what the preflight rejected. It
   // stops there: an upload with issues returns before it touches the radio.
   async function runBlockedUpload() {
-    document.querySelector("#radio-upload").dispatchEvent({ type: "click" });
+    document.querySelector("#radio-upload").dispatchEvent(domEvent({ type: "click" }));
     await flushMicrotasks();
   }
-  return { document, extraCalls, rows: () => loadedRows, loadImage, runBlockedUpload };
+  return { document, extraCalls, rowCheck, rows: () => loadedRows, loadImage, runBlockedUpload };
 }
 
 // Which channel cells are currently marked by the preflight, as
 // "<row index>:<column>".
 function markedCells(document) {
-  return channelRows(document).flatMap((tr) => tr.children
+  return channelRows(document).flatMap((tr) => Array.from(tr.children)
     .map((td, index) => (td.classList.contains("is-invalid") ? `${tr.dataset.rowIdx}:${HEADERS[index]}` : null))
     .filter(Boolean));
 }
@@ -249,18 +278,18 @@ function extraField(document, name) {
 // event would: the modal arms a field the moment its control is touched.
 function setField({ control }, value) {
   control.value = String(value);
-  control.dispatchEvent({ type: "change", target: control });
+  control.dispatchEvent(domEvent({ type: "change" }));
 }
 
 async function applyModal(document) {
-  await document.querySelector("#channel-bulk-edit-form").dispatch("submit");
+  await dispatch(document.querySelector("#channel-bulk-edit-form"), "submit");
   await flushMicrotasks();
 }
 
 function columnLabels(document) {
-  return document
+  return Array.from(document
     .querySelector("#channel-bulk-edit-grid")
-    .querySelectorAll("[name]")
+    .querySelectorAll("[name]"))
     .filter((control) => !control.name.endsWith("__apply"))
     .map((control) => control.name);
 }
@@ -301,7 +330,7 @@ test("a column the selection disagrees about is marked, one it agrees on is not"
   // Rows 0 and 1 share Power "High" but differ on Mode.
   await openBulkEditor(document, [0, 1]);
 
-  const labels = document.querySelector("#channel-bulk-edit-grid").querySelectorAll(".bulk-edit-mixed");
+  const labels = Array.from(document.querySelector("#channel-bulk-edit-grid").querySelectorAll(".bulk-edit-mixed"));
   assert.deepEqual(
     labels.map((el) => el.parentNode.textContent.replace("multiple values", "")),
     ["Name", "Frequency", "Mode"],
@@ -311,7 +340,7 @@ test("a column the selection disagrees about is marked, one it agrees on is not"
 });
 
 test("applying writes the ticked columns to every selected channel", async () => {
-  const { document, rows } = await boot();
+  const { document, rows, rowCheck } = await boot();
   await openBulkEditor(document, [0, 2]);
 
   setField(columnField(document, "Mode"), "NFM");
@@ -319,6 +348,13 @@ test("applying writes the ticked columns to every selected channel", async () =>
   await applyModal(document);
 
   assert.equal(modalIsOpen(document), false, "a successful apply closes the modal");
+  // Every selected channel's writes were checked by the runtime in one call,
+  // not one per cell or per channel.
+  assert.equal(rowCheck.calls.length, 1);
+  assert.deepEqual(
+    rowCheck.calls[0].rows.map(({ edits }) => edits.map(({ column, value }) => `${column}=${value}`)),
+    [["Mode=NFM", "Power=Low"], ["Mode=NFM", "Power=Low"]],
+  );
   const all = rows();
   assert.deepEqual(
     all.map((row) => [row.Location, row.Mode, row.Power]),
@@ -512,7 +548,7 @@ test("an apply is refused once the channel list has been replaced under it", asy
 });
 
 // The other half of what the fields were built from. Picking a radio leaves the
-// rows alone -- reloadForSelectedRadio in web/js/ui/radio-catalog.js mutates
+// rows alone -- reloadForSelectedRadio in web/js/ui/radio-catalog.ts mutates
 // them in place and swaps only the schema -- so the rows-still-present check
 // above cannot see this one, and without its own check the apply would write
 // Mode through a driver that has no Mode column (silently skipped, still
@@ -584,14 +620,14 @@ test("Escape closes the editor without touching the selection", async () => {
   const { document, rows } = await boot();
   await openBulkEditor(document, [0, 1]);
   setField(columnField(document, "Mode"), "NFM");
-  bulkButton(document).focused = false;
+  document.body.focus();
 
   document.dispatchEvent(keydownEvent("Escape"));
 
   assert.equal(modalIsOpen(document), false);
   assert.deepEqual(rows().map((row) => row.Mode), ["FM", "NFM", "FM"]);
   assert.equal(
-    bulkButton(document).focused,
+    document.activeElement === bulkButton(document),
     true,
     "Escape should hand the keyboard back to the toolbar button",
   );
@@ -604,7 +640,7 @@ test("the grid's shortcuts stand down while the bulk editor is open", async () =
   const { document } = await boot();
   await openBulkEditor(document, [0]);
 
-  document.dispatchEvent({ ...keydownEvent("ArrowDown"), altKey: true });
+  document.dispatchEvent(keydownEvent("ArrowDown", { altKey: true }));
 
   // Read off the grid rather than the row objects: a reorder replaces the row
   // array wholesale, which a capture taken before it would not show.
@@ -664,6 +700,13 @@ test("a bulk edit clears the highlights on the cells it rewrote, and only those"
       { rowIndex: 0, column: "Name", message: "bad name" },
       { rowIndex: 2, column: "Name", message: "bad name" },
     ],
+    // The rewritten rows are checked again, by the same per-row code the
+    // upload ran, so the driver repeats what it still objects to: the Name it
+    // never saw change. Its Mode objection went with the old Mode.
+    rowFindings: (row) => ({
+      issues: row.Name === "ALPHA" ? [{ column: "Name", message: "bad name" }] : [],
+      warnings: [],
+    }),
   });
   await runBlockedUpload();
   assert.deepEqual(markedCells(document), ["0:Name", "0:Mode", "2:Name"]);
@@ -692,4 +735,102 @@ test("a bulk edit of extras alone leaves every highlight in place", async () => 
   await applyModal(document);
 
   assert.deepEqual(markedCells(document), ["1:Mode"]);
+});
+
+// Review of #224: the driver judges a channel with its extras, so a cell
+// check still in flight when a bulk edit rewrites the row's extras answers for
+// a row that no longer exists. It must be dropped and the edit checked again
+// with the new extras, rather than its findings landing on the rewritten row.
+test("a bulk edit of extras makes a cell check in flight for those rows stale", async () => {
+  const { document, rowCheck, rows } = await boot({ heldRowChecks: true });
+  const nameEditor = channelRows(document)[0].children[HEADERS.indexOf("Name")].children[0];
+  nameEditor.value = "ZULU";
+  nameEditor.dispatchEvent(domEvent({ type: "focusout" }));
+  await flushMicrotasks();
+  assert.equal(rowCheck.calls.length, 1);
+
+  await openBulkEditor(document, [0, 1]);
+  setField(extraField(document, "scode"), "2");
+  await applyModal(document);
+  assert.equal(modalIsOpen(document), false);
+
+  rowCheck.release(0);
+  await flushMicrotasks();
+  assert.equal(rowCheck.calls.length, 2, "the pending edit is checked again");
+  const resent = rowCheck.calls[1].rows[0];
+  assert.deepEqual(resent.edits, [{ column: "Name", value: "ZULU" }]);
+  assert.equal(resent.row.__extra.scode, "2", "with the extras the row now carries");
+
+  rowCheck.release();
+  await flushMicrotasks();
+  assert.equal(rows()[0].Name, "ZULU");
+});
+
+// The grid cell showing a row's Frequency, whose title is the note on it.
+function frequencyCell(document, rowIdx) {
+  return channelRows(document)[rowIdx].children[HEADERS.indexOf("Frequency")];
+}
+
+// Issue #371: the bulk editor's check sends a row's pending cell edits ahead
+// of its own, so the runtime's answer carries their verdicts too. A pending
+// value the radio refuses is that cell's business -- its own check will mark
+// it -- and must not be read as the bulk edit refusing its value, on the same
+// column or on a column that was never ticked.
+async function bulkEditBehindPendingFrequency(pendingFrequency, column, value) {
+  const booted = await boot({ heldRowChecks: true });
+  const { document, rowCheck } = booted;
+  const editor = frequencyCell(document, 0).children[0];
+  editor.value = pendingFrequency;
+  editor.dispatchEvent(domEvent({ type: "focusout" }));
+  await flushMicrotasks();
+  assert.equal(rowCheck.waiting, 1, "the cell's own check is still in flight");
+
+  await openBulkEditor(document, [0, 1]);
+  setField(columnField(document, column), value);
+  const applying = applyModal(document);
+  await flushMicrotasks();
+  assert.equal(rowCheck.waiting, 2, "the bulk editor's check is in flight behind it");
+  assert.deepEqual(
+    rowCheck.calls[1].rows[0].edits.map((edit) => edit.column),
+    ["Frequency", column],
+    "the pending edit rides ahead of the bulk edit",
+  );
+  rowCheck.release(1);
+  await applying;
+  return booted;
+}
+
+test("a refused pending cell edit does not block a bulk edit of the same column", async () => {
+  const { document, rowCheck, rows } = await bulkEditBehindPendingFrequency("999", "Frequency", "146.000000");
+
+  assert.equal(modalIsOpen(document), false, "the bulk edit was applied");
+  assert.doesNotMatch(document.querySelector("#channel-bulk-edit-grid").textContent, /does not accept/);
+  assert.deepEqual(rows().map((row) => row.Frequency), ["146.000000", "146.000000", "145.700000"]);
+  // The refusal was of the value the bulk edit replaced, not of the one shown.
+  assert.equal(frequencyCell(document, 0).title, "");
+
+  // The cell's own answer is for a row the bulk edit has since rewritten.
+  rowCheck.release();
+  await flushMicrotasks();
+  assert.equal(rows()[0].Frequency, "146.000000");
+});
+
+test("a refused pending cell edit does not block a bulk edit of another column", async () => {
+  const { document, rows } = await bulkEditBehindPendingFrequency("999", "Mode", "NFM");
+
+  assert.equal(modalIsOpen(document), false, "the bulk edit was applied");
+  assert.equal(columnField(document, "Frequency").apply.checked, false, "Frequency was never ticked");
+  assert.doesNotMatch(document.querySelector("#channel-bulk-edit-grid").textContent, /does not accept/);
+  assert.deepEqual(rows().map((row) => row.Mode), ["NFM", "NFM", "FM"]);
+  // The pending edit's refusal is still that cell's, and shows on it.
+  assert.equal(rows()[0].Frequency, "145.500000");
+  assert.equal(frequencyCell(document, 0).title, FREQUENCY_REFUSAL);
+});
+
+test("a bulk value the radio refuses is still refused behind an accepted pending edit", async () => {
+  const { document, rows } = await bulkEditBehindPendingFrequency("146.100000", "Frequency", "200.000000");
+
+  assert.equal(modalIsOpen(document), true);
+  assert.match(document.querySelector("#channel-bulk-edit-grid").textContent, /does not accept this Frequency/);
+  assert.equal(rows()[1].Frequency, "145.600000", "nothing was written");
 });

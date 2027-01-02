@@ -57,7 +57,7 @@ class ImageOrigin(str, Enum):
     are the origins an upload may write from and a settings panel may parse.
     A ``SYNTHETIC`` image is what an offline export builds from zeroes when
     there is nothing else -- a file the user may keep, never a base for a
-    hardware write (FINDINGS: offline-export-is-not-a-radio-image).
+    hardware write.
     """
 
     NONE = "none"
@@ -87,10 +87,15 @@ class RadioSession:
     clone's ``detect_from_serial`` or an image's metadata resolves that
     selection to a variant subclass with a different codeplug layout: the
     cached bytes belong to that class and must be re-parsed by it, never by
-    the parent the user picked (FINDINGS: detection-is-part-of-the-clone).
+    the parent the user picked.
     ``unreadable_channels`` are the numbers ``get_memory`` raised on when the
     image was read; they were never in the grid, so their absence from the
-    rows is not a deletion and the upload path must not erase them.
+    rows is not a deletion and the upload path must not erase them. A row
+    the user supplies for one is written over it, and the upload or export
+    that writes it drops the number from here.
+    ``undeletable_channels`` are the channels that image held which the
+    driver will not erase (``empty`` in their ``Memory.immutable``); the grid
+    refuses to delete them, as desktop CHIRP does.
     """
 
     session_id: str
@@ -101,6 +106,10 @@ class RadioSession:
     image: Optional[bytes] = None
     image_origin: ImageOrigin = ImageOrigin.NONE
     unreadable_channels: set[int] = field(default_factory=set)
+    undeletable_channels: set[int] = field(default_factory=set)
+    # Values derived from the image, kept until the image changes; see image_memo.
+    _image_memos: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
+    _image_memo_key: tuple[Any, ...] = field(default=(), repr=False, compare=False)
 
     @classmethod
     def for_driver(cls, module_name: str, class_name: str) -> RadioSession:
@@ -226,6 +235,27 @@ class RadioSession:
                 continue
         return None
 
+    def image_memo(self, name: str, build: Callable[[], Any]) -> Any:
+        """Build a value from this session's image once, until the image changes.
+
+        For the grid's per-edit check (``normalize_and_validate_rows`` in
+        web/python/webchirp_bridge/row_validation.py), which runs on every
+        committed cell: parsing an image or building a clone-mode radio from
+        zeroes costs some 40 ms, every time, and the answer only changes when
+        the image does. The key is the image object itself (``record_image``
+        always stores a new one), its origin and the class that parsed it, so a
+        download, an image load or a detected variant drops every memo.
+        Callers must treat what they get as read-only: the value is shared by
+        every later call until the image changes.
+        """
+        key = (id(self.image), self.image, self.image_origin, self.image_cls)
+        if self._image_memo_key != key:
+            self._image_memos = {}
+            self._image_memo_key = key
+        if name not in self._image_memos:
+            self._image_memos[name] = build()
+        return self._image_memos[name]
+
     def features(self) -> Optional[chirp_common.RadioFeatures]:
         """This driver's RadioFeatures, read from its image when it has one, else None."""
         radio = self.describing_instance()
@@ -245,6 +275,14 @@ class RadioSession:
         """
         self.unreadable_channels = {int(number) for number in numbers}
 
+    def record_undeletable_channels(self, numbers: Iterable[int]) -> None:
+        """Record which channels the image held that the driver will not erase.
+
+        Always overwrites, like ``record_unreadable_channels``: they are a fact
+        about the image just read, and another radio's image may have none.
+        """
+        self.undeletable_channels = {int(number) for number in numbers}
+
     def describe(self) -> dict[str, Any]:
         """The session as JSON for the browser and the tests: identity and state, no bytes."""
         return {
@@ -256,6 +294,7 @@ class RadioSession:
             "hasBackingImage": self.has_backing_image,
             "imageSize": len(self.image) if self.image is not None else 0,
             "unreadableChannels": sorted(self.unreadable_channels),
+            "undeletableChannels": sorted(self.undeletable_channels),
         }
 
 
@@ -332,8 +371,9 @@ def resolve_session(session_id: str) -> RadioSession:
 def resolve_optional_session(session_id: str) -> Optional[RadioSession]:
     """Like ``resolve_session`` but an empty id means "no radio selected".
 
-    For the two methods that work without a radio -- CSV export and the row
-    preflight fall back to CHIRP's generic CSV driver -- so that a blank id is
+    For the methods that work without a radio -- CSV export, the row
+    preflight and the grid's per-edit check fall back to CHIRP's generic CSV
+    driver -- so that a blank id is
     a choice and only an id that names a closed session is an error.
     """
     if not str(session_id or "").strip():
