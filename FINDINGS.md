@@ -112,6 +112,7 @@ and drift on each bump.
 
 ## Analytics
 
+- **gtag-reports-the-full-url-by-default** (2026-10-11): without overrides, gtag sends the whole `location.href`, query and fragment included, as `page_location`, and `document.referrer` as `page_referrer`, which for a same-origin navigation is the full URL too. Config parameters persist for the measurement ID, so overriding both in the one `config` call covers every later event.
 - **the-second-production-domain-is-apex-only** (2026-09-19): the `api.webchirp.org` CORS allowlist lives on the server and can't be tested from here. It matches exact origins (scheme included, `Vary: Origin`), accepts `https://codeplug.org` and `https://webchirp.org`, and rejects both `www` names, so a `www` host would send telemetry while every repeater query failed.
 - **pwa-traffic-needs-a-marker-on-every-hit** (2026-08-03): to verify GA custom parameters for real, inspect the collect URL's `ep.*` params over `chrome://inspect`. GA sends custom params whether or not they are registered, so a param missing there was never attached. Headless Chromium ignores emulated `display-mode`.
 - **consent-gate-cuts-ga-counts-from-its-deploy** (2026-10-15): with basic consent mode, a visitor who declines or ignores the banner sends GA nothing at all, not even a cookieless ping, so users, sessions and every per-driver count drop from the day the banner shipped. That drop is the banner, not lost traffic; compare rates across the date, not totals.

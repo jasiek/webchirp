@@ -12,6 +12,7 @@
 // session attribution; display_mode below covers every hit including ones that
 // navigate away from start_url.
 
+import { ANDROID_APP_LAUNCH_FLAG, ANDROID_APP_LAUNCH_PARAMS } from "./android-app.ts";
 import {
   CONSENT_SETTINGS_SELECTOR,
   hideConsentBanner,
@@ -517,7 +518,10 @@ function startAnalytics(win: Window, consent: ConsentState): void {
   win.gtag("consent", "update", { analytics_storage: "granted" });
   loadGtagScript(win);
   win.gtag("js", new Date());
-  win.gtag("config", MEASUREMENT_ID, { display_mode: detectDisplayMode(win) });
+  win.gtag("config", MEASUREMENT_ID, {
+    ...scrubbedPageParams(win),
+    display_mode: detectDisplayMode(win),
+  });
 }
 
 // Undo what an Accept did: the replay queue goes, a tag loaded on this page
@@ -771,6 +775,57 @@ function loadGtagScript(win: Window): void {
   script.async = true;
   script.src = `https://www.googletagmanager.com/gtag/js?id=${MEASUREMENT_ID}`;
   (doc.head || doc.documentElement)?.appendChild(script);
+}
+
+// The queries the app itself puts on the URLs its installs open, by parameter,
+// with every value it uses: the web manifest's start_url, the Android app's
+// launcher query and that launcher's first-open flag. They are what attributes
+// an installed launch's traffic, and being fixed values they say nothing about
+// the user.
+const LAUNCH_MARKERS: Readonly<Record<string, readonly string[]>> = Object.freeze({
+  utm_source: ["pwa", ANDROID_APP_LAUNCH_PARAMS.utm_source],
+  utm_medium: ["homescreen", ANDROID_APP_LAUNCH_PARAMS.utm_medium],
+  [ANDROID_APP_LAUNCH_FLAG]: ["true", "false"],
+});
+
+// A URL with its query string and fragment cut off, or undefined when there is
+// nothing parseable to cut. gtag reports the full page URL (and the referrer,
+// which is the full URL for a same-origin navigation) on every hit unless told
+// otherwise, and the query is where links put things GA must never see: a
+// linked CSV's address, a repeater search's coordinates. Only LAUNCH_MARKERS
+// stay, matched on the value as well as the name, so a link cannot carry
+// anything else through under a marker's name.
+export function urlWithoutQuery(href: string | null | undefined): string | undefined {
+  if (!href) {
+    return undefined;
+  }
+  try {
+    const url = new URL(href);
+    const kept = new URLSearchParams(Array.from(url.searchParams).filter(
+      ([name, value]) => Object.hasOwn(LAUNCH_MARKERS, name) && LAUNCH_MARKERS[name].includes(value),
+    )).toString();
+    return `${url.origin}${url.pathname}${kept ? `?${kept}` : ""}`;
+  } catch {
+    return undefined;
+  }
+}
+
+// The page parameters for config: page_location and page_referrer with their
+// queries stripped. Config parameters persist for every later hit of the
+// measurement ID, so setting them here covers events, not just the page_view.
+// A missing referrer is left out rather than sent as "", which GA would record
+// as a value of its own.
+function scrubbedPageParams(win: Window): Record<string, string> {
+  const params: Record<string, string> = {};
+  const location = urlWithoutQuery(win.location?.href);
+  if (location) {
+    params.page_location = location;
+  }
+  const referrer = urlWithoutQuery(win.document?.referrer);
+  if (referrer) {
+    params.page_referrer = referrer;
+  }
+  return params;
 }
 
 // Wire analytics into the page, on the production host only: the install

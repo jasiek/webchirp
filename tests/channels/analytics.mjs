@@ -16,6 +16,7 @@ import {
   replayDeferredAnalytics,
   setAnalyticsConsent,
   trackEvent,
+  urlWithoutQuery,
 } from "../../web/js/analytics.ts";
 import { makeWindow } from "../support/fake-window.mjs";
 import { htmlPages, repoRoot, webDir } from "../support/repo-paths.mjs";
@@ -81,6 +82,59 @@ test("init attaches the launch context to config, never to a bare set", () => {
   // real collect payload, verified on-device. Nothing here can observe that,
   // so the shape is pinned instead.
   assert.ok(!commands.includes("set"), 'display_mode must not be sent via gtag("set")');
+});
+
+test("config reports the page and referrer without their query strings", () => {
+  // A link's query is where user data lands (a linked CSV's address, a
+  // repeater search's coordinates), and gtag reports the full URL on every hit
+  // unless config overrides it.
+  const win = consentedWindow({
+    hostname: "codeplug.org",
+    href: "https://codeplug.org/?radio=uvk5&csv_url=https%3A%2F%2Fexample.com%2Fclub.csv#sha256=ab",
+    referrer: "https://codeplug.org/models/quansheng-uv-k5.html?q=secret",
+  });
+  initAnalytics(win);
+
+  const [, , params] = calls(win).find((call) => call[0] === "config");
+  assert.equal(params.page_location, "https://codeplug.org/");
+  assert.equal(params.page_referrer, "https://codeplug.org/models/quansheng-uv-k5.html");
+  assert.ok(params.display_mode, "the launch context still rides along");
+});
+
+test("config leaves out a referrer the page does not have", () => {
+  const win = consentedWindow({ hostname: "codeplug.org" });
+  initAnalytics(win);
+
+  const [, , params] = calls(win).find((call) => call[0] === "config");
+  assert.equal(params.page_location, "https://codeplug.org/");
+  // "" would be recorded by GA as a referrer value of its own.
+  assert.ok(!("page_referrer" in params));
+});
+
+test("urlWithoutQuery keeps origin and path only", () => {
+  assert.equal(urlWithoutQuery("https://codeplug.org/a/b.html?x=1#y"), "https://codeplug.org/a/b.html");
+  assert.equal(urlWithoutQuery("https://codeplug.org"), "https://codeplug.org/");
+  assert.equal(urlWithoutQuery(""), undefined);
+  assert.equal(urlWithoutQuery(undefined), undefined);
+  assert.equal(urlWithoutQuery("not a url"), undefined);
+});
+
+test("config keeps the app's own launch markers and nothing else from the query", () => {
+  // The start_url of each install is what tells its traffic apart; a marker's
+  // name with any other value is a link's text, not the app's.
+  const { start_url: startUrl } = JSON.parse(fs.readFileSync(path.join(webDir, "manifest.webmanifest"), "utf8"));
+  const { startUrl: androidUrl } = JSON.parse(fs.readFileSync(path.join(repoRoot, "android/twa-manifest.json"), "utf8"));
+  for (const launch of [startUrl, `${androidUrl}&android_app_first_open=true`]) {
+    const href = new URL(launch, "https://webchirp.org/").href;
+    const win = consentedWindow({ href: `${href}&radio=uvk5&lat=51.5074` });
+    initAnalytics(win);
+    const [, , params] = calls(win).find((call) => call[0] === "config");
+    assert.equal(params.page_location, href);
+  }
+  assert.equal(
+    urlWithoutQuery("https://webchirp.org/?utm_source=GB3IC&android_app_first_open=51.5&utm_medium=twa"),
+    "https://webchirp.org/?utm_medium=twa",
+  );
 });
 
 test("only the production deployment reports", () => {

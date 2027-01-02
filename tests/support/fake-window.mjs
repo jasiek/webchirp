@@ -10,6 +10,9 @@
 
 // Build a fake window.
 //   hostname     - what location.hostname reports; defaults to production.
+//   href         - what location.href reports; defaults to the host's root
+//                  with `search` on it.
+//   referrer     - what document.referrer reports; defaults to "" (none).
 //   displayModes - the display-mode media queries that should match.
 //   standalone   - navigator.standalone, or undefined to leave it unset (iOS
 //                  home-screen launches are the only place it exists).
@@ -42,12 +45,14 @@ function memoryStorage() {
 
 export function makeWindow({
   hostname = "webchirp.org",
+  referrer = "",
   displayModes = [],
   standalone = undefined,
   version = { webchirpSha: "abc123" },
   fetch = async () => ({ ok: version !== null, json: async () => version }),
   broadcast = true,
   search = "",
+  href = `https://${hostname}/${search}`,
   storage = true,
 } = {}) {
   const listeners = new Map();
@@ -83,13 +88,14 @@ export function makeWindow({
         }
       }
     },
-    location: { hostname, search },
+    location: { hostname, href, search },
     // In-memory localStorage and sessionStorage; storage: false leaves the
     // window without either.
     localStorage: storage ? memoryStorage() : undefined,
     sessionStorage: storage ? memoryStorage() : undefined,
     injected,
     document: {
+      referrer,
       createElement: () => ({}),
       head: {
         appendChild(node) {
